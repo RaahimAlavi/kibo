@@ -8717,7 +8717,15 @@ export const KiboApp: React.FC<KiboAppProps> = ({
   );
 
   // Dynamically keep the native WebView2 window compact (960x580 top-center) during normal notch usage
-  // and only expand to full-screen when a full-screen feature is active, plus hint WebView2 LOW memory when tucked.
+  // and only expand to full-screen when a full-screen or bottom-of-screen overlay is actually visible.
+  // Never resize the window while chatting inside the expanded notch (prevents any horizontal jump).
+  const hasBottomVoiceOverlay =
+    !isExpanded &&
+    !showCompanionWindow &&
+    !lassoActive &&
+    (askNotchPhase !== 'idle' ||
+      (captionsEnabled && Boolean(userBubbleText || kiboReply)));
+
   const needsFullscreenOverlay =
     onboardingStep !== null ||
     lassoActive ||
@@ -8727,10 +8735,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     agentTasks.length > 0 ||
     (shouldPollGameStats && gameHudConfig.layout === 'corner') ||
     dictationState !== 'idle' ||
-    askNotchPhase === 'thinking' ||
-    Boolean(contextCard) ||
-    Boolean(kiboReply) ||
-    Boolean(userBubbleText);
+    hasBottomVoiceOverlay;
 
   const isIdleLowMemSurface =
     !needsFullscreenOverlay &&

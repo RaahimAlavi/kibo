@@ -59,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, SetCursorPos, SetWindowPos,
     SystemParametersInfoW, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
     SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, WS_CAPTION,
+    SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -762,6 +762,26 @@ pub fn force_window_topmost(hwnd_raw: isize, topmost: bool) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Atomically updates window position AND size in a single Win32 SetWindowPos call so the overlay
+/// never flashes shifted to the left/right edge between separate move and resize operations.
+pub fn set_window_rect_atomic(hwnd_raw: isize, x: i32, y: i32, w: i32, h: i32) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
 }
