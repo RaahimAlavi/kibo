@@ -3249,12 +3249,19 @@ export const KiboApp: React.FC<KiboAppProps> = ({
   );
 
   const replyDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastCommandOriginRef = useRef<'voice' | 'chat'>('voice');
 
   const showReplyWithSpeech = useCallback(
     (text: string, boldHeader?: string, actionFilePath?: string, actionLabel?: string) => {
       setAskNotchPhase('idle');
       setSoulMode('TALKING');
-      setKiboReply({ bold: boldHeader || text, rest: boldHeader ? text : undefined });
+      const showFloatingCaption = lastCommandOriginRef.current !== 'chat' && !isExpandedRef.current;
+      if (showFloatingCaption) {
+        setKiboReply({ bold: boldHeader || text, rest: boldHeader ? text : undefined });
+      } else {
+        setKiboReply(null);
+        setUserBubbleText(null);
+      }
       appendChatMessage({
         role: 'kibo',
         text: boldHeader ? `${boldHeader} :  ${text}` : text,
@@ -5653,10 +5660,17 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     async (
       rawSpeech: string,
       optionalImage?: string,
-      audioPayload?: { base64: string; mimeType: string }
+      audioPayload?: { base64: string; mimeType: string },
+      origin: 'voice' | 'chat' = 'voice'
     ) => {
       const text = rawSpeech.trim();
       if (!text && !audioPayload?.base64) return;
+
+      lastCommandOriginRef.current = origin;
+      if (origin === 'chat') {
+        setUserBubbleText(null);
+        setKiboReply(null);
+      }
 
       if (text) {
         appendChatMessage({ role: 'user', text });
@@ -5664,7 +5678,9 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         appendChatMessage({ role: 'user', text: 'Voice command' });
       }
 
-      setIsTucked(false);
+      if (origin !== 'chat') {
+        setIsTucked(false);
+      }
       setAskNotchPhase('thinking');
       setSoulMode('THINKING');
       setAskWords(text ? text.split(/\s+/) : ['Processing', 'voice...']);
@@ -8713,11 +8729,13 @@ export const KiboApp: React.FC<KiboAppProps> = ({
 
   // Keep x=0 and full screen width fixed (so the centered notch can NEVER shift horizontally),
   // and dynamically trim ONLY height: tucked (160px) -> notch (580px) -> fullscreen (sh-2).
-  // Growing height happens immediately (0ms); shrinking waits 360ms so collapse animations never clip.
+  // Typed Chat commands stay strictly inside the 580px notch window (never triggering a fullscreen
+  // swap-chain resize mid-collapse), and idle height/memory trimming waits 4s so close animations stay 60fps.
   const hasBottomVoiceOverlay =
     !isExpanded &&
     !showCompanionWindow &&
     !lassoActive &&
+    lastCommandOriginRef.current !== 'chat' &&
     (askNotchPhase !== 'idle' ||
       (captionsEnabled && Boolean(userBubbleText || kiboReply)));
 
@@ -8758,10 +8776,12 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       window.kiboAPI?.setOverlaySurface?.(needsFullscreenOverlay, isIdleLowMemSurface, desiredSurfaceMode);
       return;
     }
+    // Wait until collapse animation + immediate re-hover window pass before shrinking HWND & hinting LOW memory
+    const shrinkDelayMs = desiredSurfaceMode === 'tucked' ? 4000 : 650;
     const timer = setTimeout(() => {
       lastSurfaceRankRef.current = rank;
       window.kiboAPI?.setOverlaySurface?.(needsFullscreenOverlay, isIdleLowMemSurface, desiredSurfaceMode);
-    }, 360);
+    }, shrinkDelayMs);
     return () => clearTimeout(timer);
   }, [isSettingsOnlyWindow, needsFullscreenOverlay, isIdleLowMemSurface, desiredSurfaceMode]);
 
@@ -10212,8 +10232,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                             if (e.key === 'Enter' && chatInputText.trim()) {
                               const q = chatInputText.trim();
                               setChatInputText('');
-                              setUserBubbleText(q);
-                              executeVoiceCommand(q);
+                              executeVoiceCommand(q, undefined, undefined, 'chat');
                             }
                           }}
                           placeholder="Ask Kibo..."
@@ -10235,8 +10254,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                               const q = chatInputText.trim();
                               if (!q) return;
                               setChatInputText('');
-                              setUserBubbleText(q);
-                              executeVoiceCommand(q);
+                              executeVoiceCommand(q, undefined, undefined, 'chat');
                             }}
                             style={{
                               background: '#38BDF8',
@@ -14335,7 +14353,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         </div>
       )}
 
-      {!isExpanded && !showCompanionWindow && askNotchPhase !== 'idle' && !lassoActive && dictationState === 'idle' && (
+      {!isExpanded && !showCompanionWindow && askNotchPhase !== 'idle' && lastCommandOriginRef.current !== 'chat' && !lassoActive && dictationState === 'idle' && (
         <div className="kibo-ask-stage-hud">
           <div className="kibo-voice-pill user-glass ask-wide-pill">
             <span className="kibo-pill-wave" aria-hidden="true">
