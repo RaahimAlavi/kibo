@@ -2066,6 +2066,10 @@ export const KiboApp: React.FC<KiboAppProps> = ({
   }, [geminiDraftKey, tavilyDraftKey, showInTaskbar]);
 
   const [autoTuckEnabled, setAutoTuckEnabled] = useState<boolean>(() => localStorage.getItem('kibo_autotuck') !== 'false');
+  const autoTuckEnabledRef = useRef<boolean>(autoTuckEnabled);
+  useEffect(() => {
+    autoTuckEnabledRef.current = autoTuckEnabled;
+  }, [autoTuckEnabled]);
   const [autoHideFullscreen, setAutoHideFullscreen] = useState<boolean>(() => localStorage.getItem('kibo_auto_hide_fullscreen') === 'true');
   const autoHideFullscreenRef = useRef<boolean>(autoHideFullscreen);
   useEffect(() => {
@@ -2726,6 +2730,10 @@ export const KiboApp: React.FC<KiboAppProps> = ({
   useEffect(() => {
     isExpandedRef.current = isExpanded;
   }, [isExpanded]);
+  const showMediaNotchRef = useRef(showMediaNotch);
+  useEffect(() => {
+    showMediaNotchRef.current = showMediaNotch;
+  }, [showMediaNotch]);
   const isTuckedRef = useRef(isTucked);
   useEffect(() => {
     isTuckedRef.current = isTucked;
@@ -3298,30 +3306,39 @@ export const KiboApp: React.FC<KiboAppProps> = ({
 
       let speechFinished = false;
 
-      const scheduleDismiss = (delayMs = 4500) => {
+      const scheduleDismiss = (delayMs = 2600) => {
         if (replyDismissTimerRef.current) clearTimeout(replyDismissTimerRef.current);
         replyDismissTimerRef.current = setTimeout(() => {
           if (!voiceEngine.isSpeaking()) {
             setSoulMode((curr) => (curr === 'DANCING' ? 'DANCING' : 'LISTENING'));
             setKiboReply(null);
             setUserBubbleText(null);
+            // Shrink the notch back up at the exact same moment the voice reply chatboxes dismiss
+            if (
+              autoTuckEnabledRef.current &&
+              !isExpandedRef.current &&
+              !showMediaNotchRef.current &&
+              lastCommandOriginRef.current !== 'chat'
+            ) {
+              setIsTucked(true);
+            }
           } else {
-            scheduleDismiss(2000);
+            scheduleDismiss(1600);
           }
         }, delayMs);
       };
 
       speakAsKibo(text, () => {
         speechFinished = true;
-        scheduleDismiss(4500);
+        scheduleDismiss(2600);
       });
 
       // Generous fallback in case speech doesn't fire onEnd
       const words = text.split(/\s+/).length;
-      const expectedDurationMs = Math.max(12000, words * 380 + 6000);
+      const expectedDurationMs = Math.max(9000, words * 360 + 4500);
       setTimeout(() => {
         if (!speechFinished && !voiceEngine.isSpeaking()) {
-          scheduleDismiss(3000);
+          scheduleDismiss(2200);
         }
       }, expectedDurationMs);
     },
@@ -5297,7 +5314,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     if (!isBusy && !isTucked) {
       idleTuckTimerRef.current = setTimeout(() => {
         setIsTucked(true);
-      }, 25000);
+      }, 8000);
     }
 
     return () => {
@@ -5837,23 +5854,53 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       }
       desktopContext.dndActive = gameDndRef.current.dndActive;
 
-      // On-demand native Windows UIA + WinRT OCR screen scan (~130ms, 0% idle CPU/GPU):
-      // Triggered ONLY when the user asks about what's on screen, an error, reading/summarizing
-      // the active window/page, or spotting/clicking a visible UI control.
+      // On-demand hybrid visual + native Windows UIA/WinRT OCR capture (0% idle CPU/GPU):
+      // Captures a fresh screenshot when the user asks about visual appearance (wallpaper, photos,
+      // colors, images, desktop, design, screen) AND runs local UIA + WinRT OCR in parallel so
+      // Kibo sees both exact pixels and exact on-screen text/UI controls in Chat and Voice.
       const promptForScan = (text || '').trim();
-      const needsOnDeviceScreenScan =
+      const needsVisualCapture =
         (!promptForScan && Boolean(audioPayload)) ||
         (promptForScan.length > 0 &&
-          /\b(?:on\s+(?:my\s+)?screen|what(?:'s| is)\s+(?:on\s+)?(?:my\s+)?screen|looking\s+at|read\s+(?:this|my\s+screen|the\s+screen|the\s+error)|this\s+error|error\s+message|what\s+does\s+(?:this|it)\s+say|what(?:'s| is)\s+(?:open|showing|happening|wrong\s+here|this\s+page|this\s+window)|summarize\s+(?:this|the\s+page|the\s+screen|what\s+i'?m\s+reading)|explain\s+(?:this|the\s+error|this\s+code|this\s+screen)|fix\s+this\s+error|debug\s+this|can\s+you\s+see|see\s+my\s+screen|what\s+buttons?|visible\s+on\s+screen)\b/i.test(
+          (/\b(?:wallpaper|background|screenshot|photo|picture|image|pic|thumbnail|artwork|drawing|poster|meme|desktop|colou?r|aesthetic|behind\s+you|on\s+(?:my\s+)?screen|what(?:'s| is)\s+(?:on\s+)?(?:my\s+)?screen|look(?:ing)?\s+at|can\s+you\s+see|see\s+(?:this|my)|what\s+does\s+(?:this|it)\s+look\s+like)\b/i.test(
+            promptForScan
+          ) ||
+            /\b(?:describe|explain(?:\s+me)?|read|fix|debug|summarize|check|review|what(?:'s| is))\s+(?:this|that|what(?:'s| is)\s+(?:here|showing|happening|wrong|open)|(?:the|my)\s+(?:wallpaper|background|screen|page|window|error|code|image|photo|picture|design|layout|ui|chart|graph|desktop))\b/i.test(
+              promptForScan
+            )));
+
+      const needsOnDeviceScreenScan =
+        needsVisualCapture ||
+        (promptForScan.length > 0 &&
+          /\b(?:this\s+error|error\s+message|what\s+does\s+(?:this|it)\s+say|what(?:'s| is)\s+(?:open|showing|happening|wrong\s+here|this\s+page|this\s+window)|summarize\s+(?:this|the\s+page|the\s+screen|what\s+i'?m\s+reading)|what\s+buttons?|visible\s+on\s+screen)\b/i.test(
             promptForScan
           ));
 
-      if (needsOnDeviceScreenScan && (window as any).kiboAPI?.scanUIElements) {
+      let resolvedImage = optionalImage;
+      const shouldFetchFreshShot = needsVisualCapture && !resolvedImage && Boolean((window as any).kiboAPI?.captureScreen);
+      const shouldRunUiaOcr = needsOnDeviceScreenScan && Boolean((window as any).kiboAPI?.scanUIElements);
+
+      if (shouldFetchFreshShot || shouldRunUiaOcr) {
         try {
-          const scanRes: any = await Promise.race([
-            (window as any).kiboAPI.scanUIElements(),
-            new Promise((resolve) => setTimeout(() => resolve(null), 1200)),
+          const [shotRes, scanRes]: [any, any] = await Promise.all([
+            shouldFetchFreshShot
+              ? Promise.race([
+                  (window as any).kiboAPI.captureScreen(),
+                  new Promise((resolve) => setTimeout(() => resolve(null), 1500)),
+                ]).catch(() => null)
+              : Promise.resolve(null),
+            shouldRunUiaOcr
+              ? Promise.race([
+                  (window as any).kiboAPI.scanUIElements(),
+                  new Promise((resolve) => setTimeout(() => resolve(null), 1200)),
+                ]).catch(() => null)
+              : Promise.resolve(null),
           ]);
+
+          if (shotRes?.success && typeof shotRes.image === 'string' && shotRes.image.length > 100) {
+            resolvedImage = shotRes.image;
+          }
+
           if (scanRes?.ok) {
             if (typeof scanRes.screenText === 'string' && scanRes.screenText.trim()) {
               desktopContext.screenText = scanRes.screenText.trim().slice(0, 1150);
@@ -5885,7 +5932,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
 
       if (apiKey && apiKey.trim()) {
         try {
-          const res = await queryGemini(cleanCommand || text, apiKey, optionalImage, audioPayload, {
+          const res = await queryGemini(cleanCommand || text, apiKey, resolvedImage, audioPayload, {
             history: priorHistory,
             desktopContext,
           });
@@ -5903,7 +5950,13 @@ export const KiboApp: React.FC<KiboAppProps> = ({
             setSoulMode('LISTENING');
             if (origin !== 'chat') {
               setKiboReply({ bold: "I didn't catch that. Hold and speak clearly." });
-              setTimeout(() => setKiboReply(null), 3000);
+              setTimeout(() => {
+                setKiboReply(null);
+                setUserBubbleText(null);
+                if (autoTuckEnabledRef.current && !isExpandedRef.current && !showMediaNotchRef.current) {
+                  setIsTucked(true);
+                }
+              }, 2600);
             }
             return;
           }
@@ -6469,7 +6522,10 @@ export const KiboApp: React.FC<KiboAppProps> = ({
           setUserBubbleText(null);
           setKiboReply(null);
           setContextCard(null);
-        }, 3800);
+          if (autoTuckEnabledRef.current && !isExpandedRef.current && !showMediaNotchRef.current && origin !== 'chat') {
+            setIsTucked(true);
+          }
+        }, 3200);
         return;
       }
 
@@ -6672,7 +6728,10 @@ export const KiboApp: React.FC<KiboAppProps> = ({
           setUserBubbleText(null);
           setKiboReply(null);
           setContextCard(null);
-        }, 3800);
+          if (autoTuckEnabledRef.current && !isExpandedRef.current && !showMediaNotchRef.current && origin !== 'chat') {
+            setIsTucked(true);
+          }
+        }, 3200);
         return;
       }
 
@@ -8055,26 +8114,10 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                     .replace(/\b(?:keyboard|keybo|keebo|kilo)\.(txt|text|pdf|docx|doc|md|markdown|json|csv|html)\b/gi, 'kibo.$1')
                     .replace(/\b(?:keyboard|keybo|keebo)\s+dot\s+(txt|text|pdf|docx|doc|md|markdown)\b/gi, 'kibo.$1');
                   setUserBubbleText(transcript);
-                  const lower = transcript.toLowerCase();
-                  let screenImage: string | undefined = undefined;
-                  if (
-                    lower.includes('screen') ||
-                    lower.includes('look at') ||
-                    lower.includes('this error') ||
-                    lower.includes('what is this') ||
-                    lower.includes('code') ||
-                    lower.includes('read')
-                  ) {
-                    let shotImage = capturedScreenRef.current;
-                    if (!shotImage) {
-                      const shot = await window.kiboAPI?.captureScreen();
-                      shotImage = shot?.image;
-                    }
-                    screenImage = shotImage;
-                  }
-                  await executeVoiceCommand(transcript, screenImage);
+                  // Fresh visual screenshot + on-device OCR are handled cleanly in parallel inside executeVoiceCommand
+                  await executeVoiceCommand(transcript);
                 } else if (base64Audio && base64Audio.length > 300) {
-                  // Single-pass audio-to-action: send compact 24kbps Opus directly to Gemini 2.5 Flash Lite (1 call instead of 2!)
+                  // Single-pass audio-to-action (executeVoiceCommand attaches fresh screen capture + OCR automatically)
                   await executeVoiceCommand('', undefined, {
                     base64: base64Audio,
                     mimeType: blob.type || 'audio/webm',
@@ -8083,7 +8126,13 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                   setAskNotchPhase('idle');
                   setSoulMode('LISTENING');
                   setKiboReply({ bold: "I didn't catch that. Hold and speak clearly." });
-                  setTimeout(() => setKiboReply(null), 3500);
+                  setTimeout(() => {
+                    setKiboReply(null);
+                    setUserBubbleText(null);
+                    if (autoTuckEnabledRef.current && !isExpandedRef.current && !showMediaNotchRef.current) {
+                      setIsTucked(true);
+                    }
+                  }, 2600);
                 }
               } else if (mode === 'DICTATE') {
                 let cleaned = liveSpeechRef.current.trim();
