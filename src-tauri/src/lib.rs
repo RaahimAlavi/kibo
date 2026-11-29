@@ -90,6 +90,8 @@ impl Default for ShortcutsConfig {
 }
 
 static GAME_ACTIVE: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+static LAST_NON_KIBO_WINDOW: Lazy<Mutex<(String, String)>> =
+    Lazy::new(|| Mutex::new((String::new(), String::new())));
 
 static HITBOX: Lazy<Mutex<HitboxState>> = Lazy::new(|| {
     Mutex::new(HitboxState {
@@ -879,11 +881,24 @@ fn update_shortcuts(app: AppHandle, shortcuts: ShortcutsConfig) -> ShortcutsConf
 #[tauri::command]
 fn get_active_page_context() -> Value {
     let fg = win32::get_foreground_info();
+    let fg_low = fg.proc_name.to_lowercase();
+    let (proc_name, win_title) = if fg_low == "kibo" || fg_low.is_empty() {
+        LAST_NON_KIBO_WINDOW
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    } else {
+        (fg.proc_name.clone(), fg.title.clone())
+    };
     let (b_title, b_url) = services::get_active_browser_context();
+    let clip_raw = telemetry::read_clipboard_text();
+    let clip_trimmed: String = clip_raw.trim().chars().take(420).collect();
     json!({
-        "title": if !b_title.is_empty() { b_title } else { fg.title },
+        "title": if !b_title.is_empty() { b_title } else { win_title.clone() },
+        "windowTitle": win_title,
         "url": b_url,
-        "process": fg.proc_name,
+        "process": proc_name,
+        "clipboardPreview": clip_trimmed,
     })
 }
 
@@ -1215,6 +1230,11 @@ fn start_background_watchers(app: AppHandle) {
 
                 if proc_low == "kibo" || title_low.contains("kibo settings") {
                     continue;
+                }
+                if !info.proc_name.is_empty() {
+                    if let Ok(mut last_win) = LAST_NON_KIBO_WINDOW.lock() {
+                        *last_win = (info.proc_name.clone(), info.title.clone());
+                    }
                 }
 
                 let current_game = if win32::is_game_foreground(&info) {

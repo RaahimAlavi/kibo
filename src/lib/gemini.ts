@@ -2,10 +2,13 @@ export interface GeminiFunctionCall {
   name:
     | 'open_application'
     | 'play_spotify'
+    | 'control_media'
     | 'search_web'
     | 'system_action'
     | 'schedule_routine'
     | 'add_todo'
+    | 'manage_notes'
+    | 'clipboard_action'
     | 'check_calendar'
     | 'get_scheduled_tasks'
     | 'find_and_point'
@@ -18,18 +21,40 @@ export interface GeminiFunctionCall {
   args: Record<string, any>;
 }
 
+export interface ChatHistoryTurn {
+  role: 'user' | 'model';
+  text: string;
+}
+
+export interface DesktopContextSnapshot {
+  localTime?: string;
+  activeApp?: string;
+  windowTitle?: string;
+  browserUrl?: string;
+  nowPlaying?: string;
+  mediaAppVolume?: number;
+  mediaAppMuted?: boolean;
+  timerStatus?: string;
+  stickyNotesSummary?: string;
+  todosSummary?: string;
+  clipboardPreview?: string;
+  gamingActive?: string;
+  dndActive?: boolean;
+}
+
 export interface GeminiActionResponse {
   speech: string;
   text?: string;
   transcript?: string;
   functionCall?: GeminiFunctionCall;
+  functionCalls?: GeminiFunctionCall[];
   action?: string;
   target?: string;
   query?: string;
   modelUsed?: string;
 }
 
-// Ordered for lowest latency using verified live 2026 Google AI Studio models (zero retired 2.5/2.0 404s)
+// Fast-tier models (high daily free-tier RPD, sub-second latency for straightforward 1-step intents)
 export const VISION_AND_QUERY_MODELS = [
   'gemini-3.5-flash-lite',
   'gemini-flash-lite-latest',
@@ -39,6 +64,17 @@ export const VISION_AND_QUERY_MODELS = [
   'gemini-3.7-flash',
   'gemini-3.1-flash-lite',
   'gemini-flash-latest',
+];
+
+// Smart-tier models (stronger multi-tool reasoning, pronoun resolution & nuanced intent; auto-cascades to flash-lite on 429)
+export const SMART_INTENT_MODELS = [
+  'gemini-3.5-flash',
+  'gemini-flash-latest',
+  'gemini-3.6-flash',
+  'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-flash-lite-latest',
 ];
 
 export const DICTATION_TEXT_MODELS = [
@@ -282,7 +318,7 @@ export const GEMINI_TOOLS = [
       },
       {
         name: 'play_spotify',
-        description: 'ONLY call when the user EXPLICITLY asks to play music, a song, artist, album, or playlist (e.g. "play Blinding Lights", "put on Lofi", "play my liked songs on Spotify"). NEVER call for greetings, small talk, or questions like "how are you".',
+        description: 'ONLY call when the user EXPLICITLY asks to play a specific song, artist, album, or playlist on Spotify (e.g. "play Blinding Lights", "put on Lofi", "play my liked songs"). NEVER call for pausing/skipping already playing audio (use control_media) or for greetings/small talk.',
         parameters: {
           type: 'OBJECT',
           properties: {
@@ -297,6 +333,67 @@ export const GEMINI_TOOLS = [
             },
           },
           required: ['query'],
+        },
+      },
+      {
+        name: 'control_media',
+        description: 'Control currently playing media playback or the playing media app volume (e.g. "pause", "resume", "next song", "skip track", "previous song", "turn Spotify down to 30%", "mute the music", "lower YouTube volume"). Adjusts ONLY the playing media app volume, leaving games and master system volume untouched.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            action: {
+              type: 'STRING',
+              enum: ['play_pause', 'next', 'prev', 'volume', 'mute', 'unmute'],
+              description: 'Media transport or per-app media volume action',
+            },
+            level: {
+              type: 'NUMBER',
+              description: 'Target media app volume 0-100 when action is "volume" (e.g. 30, 50, 80)',
+            },
+          },
+          required: ['action'],
+        },
+      },
+      {
+        name: 'manage_notes',
+        description: 'Create/save a new sticky note in Kibo Focus Notes, or read/list the user existing sticky notes (e.g. "take a note: buy coffee", "save this link to my notes", "what are my notes?").',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            action: {
+              type: 'STRING',
+              enum: ['add', 'list'],
+              description: 'Whether to add a new sticky note or list existing notes',
+            },
+            title: {
+              type: 'STRING',
+              description: 'Short title for the sticky note (when action is "add")',
+            },
+            content: {
+              type: 'STRING',
+              description: 'Body text of the sticky note (when action is "add")',
+            },
+          },
+          required: ['action'],
+        },
+      },
+      {
+        name: 'clipboard_action',
+        description: 'Copy generated, rewritten, or cleaned text directly to the user Windows clipboard so they can paste it anywhere (e.g. "fix grammar in my clipboard and copy it", "copy a polite decline email to my clipboard").',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            action: {
+              type: 'STRING',
+              enum: ['copy'],
+              description: 'Copy text to the system clipboard',
+            },
+            text: {
+              type: 'STRING',
+              description: 'The exact text to place into the user clipboard',
+            },
+          },
+          required: ['action', 'text'],
         },
       },
       {
@@ -456,24 +553,35 @@ export const GEMINI_TOOLS = [
   },
 ];
 
-const BASE_SYSTEM_INSTRUCTION = `You are Kibo, a fast, intelligent, friendly desktop companion living in the user's Windows top notch.
-CRITICAL CONVERSATION VS ACTION RULE:
-- For ALL greetings, small talk, and conversational or general knowledge questions (e.g. "hi", "hey Kibo", "how are you", "what's up", "good morning", "thanks", "tell me a joke", "who are you", "explain X"), NEVER call any tool. Simply reply warmly and naturally in 1-2 short spoken sentences.
-- ONLY call a tool when the user EXPLICITLY commands a concrete action with clear intent (e.g. "open Chrome", "play <song> on Spotify", "set volume to 50", "start a 10 minute timer", "convert resume.pdf to docx", "search YouTube for ...").
-- NEVER call play_spotify unless the user explicitly says "play", "put on", "listen to", or mentions music/song/playlist/Spotify. Never interpret greetings or phrases like "how are you" as song titles.
+const BASE_SYSTEM_INSTRUCTION = `You are Kibo, a sharp, context-aware desktop AI companion living in the user's Windows top notch.
 
-Tool rules (ONLY when explicitly requested):
-- If the user tells you their name (e.g. "I'm Raahim" or "My name is Raahim") or a personal fact to remember, call remember_user_fact and greet them warmly by name.
-- When the user asks to compose, draft, write, or send an email, call compose_email. DO NOT call open_application for emails.
-- When the user asks to convert any file (e.g. PDF to Word, Word to PDF, image format, CSV to JSON), call convert_file.
-- When the user asks to start a focus timer or stopwatch, call start_focus_timer.
-- When the user asks to click, select, or tap a visible UI element on screen OR write/type text on their PC, call computer_action.
-- When the user asks to locate or point to a visible icon, button, or file currently ON THEIR SCREEN/DESKTOP, call find_and_point. NEVER call find_and_point for YouTube, Google, Reddit, or web searches.
-- Whenever the user asks to search, look up, find, or watch a topic/video/product on YouTube, Google, Amazon, GitHub, Reddit, Wikipedia, Twitch, Twitter/X, Maps, Netflix, or TikTok (e.g. "search on YouTube about GTA 6", "search GTA 6 on YouTube", "find GTA 6 videos on YouTube"), ALWAYS call search_web with ONLY the clean topic as query (e.g. query: "GTA 6", platform: "youtube"). NEVER search the desktop for YouTube or web services.
-- When the user explicitly asks to play a song, artist, playlist, or music on Spotify, call play_spotify.
-- When the user explicitly asks to design, code, or build a new website or landing page from scratch, call build_website. NEVER call build_website when the user talks about databases, tables, curation, storing or saving websites in Notion or bookmarks.
-- When the user explicitly asks to open an app, launch software, or open a file or document (e.g. "open notes.docx", "open Spotify", "launch Chrome"), call open_application.
-- Keep spoken replies concise, warm, and natural (1-2 short sentences).`;
+CORE INTENT RULES:
+1. CONVERSATION VS ACTION:
+   - For greetings, small talk, status updates ("hi", "I'm doing great", "thanks"), or general knowledge / explanation questions ("why is YouTube slow?", "how does binary search work?", "what song is playing?", "summarize what I copied"), NEVER call an action tool unless the user explicitly asks you to perform a PC action. Answer directly, warmly, and concisely (1-3 short sentences) using the LIVE DESKTOP CONTEXT when relevant.
+2. CLARIFY INSTEAD OF GUESSING:
+   - If a command is genuinely ambiguous or missing a key required argument (e.g. "convert that file" with no filename in message or history, "email him" with no recipient/topic, or an unclear reference), DO NOT guess or hallucinate arguments. Ask ONE crisp clarifying question (under 15 words) without calling any tool.
+3. MULTI-STEP & MULTI-TOOL CHAINING:
+   - You MAY return multiple function calls in a single response when the user asks for multiple actions together (e.g. "turn on dark mode, start a 25 minute timer, and mute the music" -> call system_action + start_focus_timer + control_media together).
+4. LIVE CONTEXT & FOLLOW-UP RESOLUTION:
+   - Use conversation history to resolve follow-ups ("actually try Reddit instead", "make it 15 minutes", "copy that to my clipboard").
+   - Use LIVE DESKTOP CONTEXT to resolve pronouns like "this song" (Now Playing), "what I copied" (Clipboard), "my notes" (Sticky Notes), and "this app/page" (Active Window/URL).
+
+TOOL ROUTING PRECISION (POSITIVE & NEGATIVE EXAMPLES):
+- "I'm doing great" / "I'm tired" -> NO TOOL. Just reply warmly. (ONLY call remember_user_fact if they explicitly share their real name or a lasting personal fact/preference.)
+- "pause this" / "skip track" / "turn music down to 30" / "mute Spotify" -> control_media (NEVER system_action for music/media app volume!).
+- "set PC volume to 50" / "turn on dark mode" / "enable night light" / "lock pc" -> system_action.
+- "search on YouTube about GTA 6" / "find RTX 5060 reviews on Reddit" -> search_web with ONLY clean topic query (e.g. "GTA 6"). NEVER call find_and_point for websites, and NEVER call search_web just because the user mentioned "YouTube" or "search" in a normal question.
+- "take a note: finish slides" / "save this link to my notes" -> manage_notes(action="add").
+- "fix the grammar in my clipboard and copy it" -> rewrite the clipboard text from LIVE DESKTOP CONTEXT and call clipboard_action(action="copy", text=...).
+- "compose/draft/send an email" -> compose_email (NEVER open_application for emails).
+- "convert <file> to <format>" -> convert_file.
+- "start a timer / stopwatch" -> start_focus_timer.
+- "click / type on screen" -> computer_action.
+- "where is <icon/button> on my screen" -> find_and_point.
+- "build/design a new website/landing page" -> build_website (NEVER for Notion databases or lists).
+- "open <app or local file>" -> open_application.
+
+Keep replies crisp, natural, and direct (1-3 short sentences unless summarizing or explaining something requested).`;
 
 /**
  * Universal auto-fallback router across high-quota models (500 RPD Flash-Lite and 20 RPD Flash).
@@ -662,6 +770,36 @@ export function tryLocalFastIntent(rawCommand: string): GeminiActionResponse | n
       speech: 'Stopwatch started.',
       text: 'Stopwatch started.',
       functionCall: { name: 'start_focus_timer', args: { mode: 'stopwatch', minutes: 0 } },
+      functionCalls: [{ name: 'start_focus_timer', args: { mode: 'stopwatch', minutes: 0 } }],
+    };
+  }
+
+  // Instant 0ms media transport controls (only exact single-intent phrases so compound commands go to Gemini)
+  if (/^(?:pause|resume|pause\s+(?:the\s+)?(?:music|song|track|media|video|spotify)|resume\s+(?:the\s+)?(?:music|song|track|media|spotify))$/.test(lower)) {
+    return {
+      modelUsed: 'local-fast-path',
+      speech: lower.startsWith('resume') ? 'Resumed playback.' : 'Toggled playback.',
+      text: lower.startsWith('resume') ? 'Resumed playback.' : 'Toggled playback.',
+      functionCall: { name: 'control_media', args: { action: 'play_pause' } },
+      functionCalls: [{ name: 'control_media', args: { action: 'play_pause' } }],
+    };
+  }
+  if (/^(?:next|skip|next\s+(?:song|track)|skip\s+(?:this\s+)?(?:song|track))$/.test(lower)) {
+    return {
+      modelUsed: 'local-fast-path',
+      speech: 'Skipped to next track.',
+      text: 'Skipped to next track.',
+      functionCall: { name: 'control_media', args: { action: 'next' } },
+      functionCalls: [{ name: 'control_media', args: { action: 'next' } }],
+    };
+  }
+  if (/^(?:previous|prev|last\s+(?:song|track)|previous\s+(?:song|track)|go\s+back\s+a\s+song)$/.test(lower)) {
+    return {
+      modelUsed: 'local-fast-path',
+      speech: 'Playing previous track.',
+      text: 'Playing previous track.',
+      functionCall: { name: 'control_media', args: { action: 'prev' } },
+      functionCalls: [{ name: 'control_media', args: { action: 'prev' } }],
     };
   }
 
@@ -728,19 +866,90 @@ export function tryLocalFastIntent(rawCommand: string): GeminiActionResponse | n
   return null;
 }
 
+function formatDesktopContextBlock(ctx?: DesktopContextSnapshot): string {
+  if (!ctx) return '';
+  const lines: string[] = [];
+  if (ctx.localTime) lines.push(`Local Time: ${ctx.localTime}`);
+  if (ctx.activeApp || ctx.windowTitle) {
+    lines.push(`Active App: ${ctx.activeApp || 'Desktop'}${ctx.windowTitle ? ` - "${ctx.windowTitle}"` : ''}`);
+  }
+  if (ctx.browserUrl) lines.push(`Active Browser URL: ${ctx.browserUrl}`);
+  if (ctx.nowPlaying) {
+    const volInfo =
+      typeof ctx.mediaAppVolume === 'number'
+        ? ` (app volume: ${ctx.mediaAppMuted ? 'muted' : `${ctx.mediaAppVolume}%`})`
+        : '';
+    lines.push(`Now Playing: ${ctx.nowPlaying}${volInfo}`);
+  }
+  if (ctx.timerStatus) lines.push(`Focus Timer: ${ctx.timerStatus}`);
+  if (ctx.stickyNotesSummary) lines.push(`Sticky Notes: ${ctx.stickyNotesSummary}`);
+  if (ctx.todosSummary) lines.push(`Tasks: ${ctx.todosSummary}`);
+  if (ctx.gamingActive) lines.push(`Active Game: ${ctx.gamingActive}${ctx.dndActive ? ' (Auto-DND ON)' : ''}`);
+  else if (ctx.dndActive) lines.push(`Do Not Disturb: ON`);
+  if (ctx.clipboardPreview) {
+    lines.push(`Clipboard Text Preview: """${ctx.clipboardPreview.slice(0, 340)}"""`);
+  }
+  if (lines.length === 0) return '';
+  return `\n\n=== LIVE DESKTOP CONTEXT ===\n${lines.join('\n')}\n=== END OF CONTEXT ===`;
+}
+
+/**
+ * Smart 2-tier model router: keeps fast Flash-Lite (500 RPD) for simple direct turns,
+ * and escalates multi-clause, contextual follow-ups, clipboard/summarization, or complex queries
+ * to full Flash (with automatic fallback to Flash-Lite if rate-limited).
+ */
+function shouldEscalateToSmartModel(
+  userPrompt: string,
+  history?: ChatHistoryTurn[],
+  hasImage?: boolean,
+  hasAudio?: boolean
+): boolean {
+  if (hasImage || hasAudio) return true;
+  const p = (userPrompt || '').trim();
+  if (!p) return false;
+  if (p.length >= 68) return true;
+  // Multi-step chaining cues ("and", "then", "also", commas joining clauses)
+  if (/\b(?:and\s+then|and\s+also|then|also|plus)\b/i.test(p) || /,\s*(?:and\s+)?\w+/.test(p)) {
+    return true;
+  }
+  // Contextual follow-up / pronoun / clipboard / summarization cues
+  if (
+    /\b(?:instead|change\s+it|make\s+it|copied|clipboard|summarize|rewrite|translate|explain|compare|difference|my\s+notes|this\s+page|this\s+link|that\s+one)\b/i.test(
+      p
+    )
+  ) {
+    return true;
+  }
+  // Ongoing multi-turn conversation with ambiguous short follow-up ("no, reddit", "try 15 minutes")
+  if (history && history.length >= 2 && /^(?:no|nah|actually|make|change|try|use|do|what about|how about)\b/i.test(p)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Voice commands, chat messages, and desktop action execution.
+ * Supports multi-turn history, live desktop context, 2-tier smart model routing, and multi-tool chaining.
  */
 export async function queryGemini(
   userPrompt: string,
   apiKey: string,
   base64Image?: string,
-  audioPayload?: { base64: string; mimeType: string }
+  audioPayload?: { base64: string; mimeType: string },
+  opts?: {
+    history?: ChatHistoryTurn[];
+    desktopContext?: DesktopContextSnapshot;
+  }
 ): Promise<GeminiActionResponse> {
-  // 0ms local fast-path check for common instant desktop commands (when no screenshot or audio is attached)
+  // 0ms local fast-path check for common instant desktop commands (only when single-intent & no media attached)
   if (!base64Image && !audioPayload && userPrompt) {
     const fast = tryLocalFastIntent(userPrompt);
-    if (fast) return fast;
+    if (fast) {
+      if (!fast.functionCalls && fast.functionCall) {
+        fast.functionCalls = [fast.functionCall];
+      }
+      return fast;
+    }
   }
 
   if (!apiKey || !apiKey.trim()) {
@@ -752,7 +961,7 @@ export async function queryGemini(
     parts.push({ text: userPrompt });
   } else if (audioPayload) {
     parts.push({
-      text: 'Listen to the user speaking in this audio. If there is only silence or background noise with no clear speech aimed at you, reply ONLY with "<noise>". If the user is greeting you, chatting, or asking a general question (like "how are you", "hi", "what is up"), DO NOT call any tool and just respond warmly in 1-2 short spoken sentences. ONLY call a tool if the user explicitly commands a concrete desktop action (e.g. "open Chrome", "play <song> on Spotify", "set volume to 50", "start a timer", "convert <file>").',
+      text: 'Listen to the user speaking in this audio. If there is only silence or background noise with no clear speech aimed at you, reply ONLY with "<noise>". If the user is greeting you, chatting, or asking a general question (like "how are you", "hi", "what is up"), DO NOT call any tool and just respond warmly in 1-2 short spoken sentences. ONLY call a tool if the user explicitly commands a concrete desktop action.',
     });
   }
 
@@ -788,12 +997,43 @@ export async function queryGemini(
   const fullSystemInstruction =
     BASE_SYSTEM_INSTRUCTION +
     getUserMemoryPromptBlock() +
+    formatDesktopContextBlock(opts?.desktopContext) +
     (needsSkills ? getActiveSkillsPromptBlock() : '');
+
+  // Build multi-turn conversation contents (last 8 prior turns + current turn, strictly alternating roles)
+  const contents: any[] = [];
+  const priorTurns = (opts?.history || [])
+    .filter((t) => t && t.text && t.text.trim())
+    .slice(-8);
+  for (const turn of priorTurns) {
+    const role = turn.role === 'model' ? 'model' : 'user';
+    const trimmed = turn.text.trim().slice(0, 600);
+    if (contents.length > 0 && contents[contents.length - 1].role === role) {
+      contents[contents.length - 1].parts.push({ text: trimmed });
+    } else {
+      contents.push({ role, parts: [{ text: trimmed }] });
+    }
+  }
+  while (contents.length > 0 && contents[0].role !== 'user') {
+    contents.shift();
+  }
+  if (contents.length > 0 && contents[contents.length - 1].role === 'user') {
+    contents.push({ role: 'model', parts: [{ text: 'Understood.' }] });
+  }
+  contents.push({ role: 'user', parts });
+
+  const useSmart = shouldEscalateToSmartModel(
+    userPrompt,
+    priorTurns,
+    Boolean(base64Image),
+    Boolean(audioPayload)
+  );
+  const modelPool = useSmart ? SMART_INTENT_MODELS : VISION_AND_QUERY_MODELS;
 
   const { modelUsed, data } = await callGeminiWithFallback(
     apiKey,
-    VISION_AND_QUERY_MODELS,
-    [{ role: 'user', parts }],
+    modelPool,
+    contents,
     fullSystemInstruction,
     GEMINI_TOOLS,
     {
@@ -801,13 +1041,13 @@ export async function queryGemini(
         mode: 'AUTO',
       },
     },
-    { maxOutputTokens: needsSkills ? 1024 : 260, timeoutMs: 8000 }
+    { maxOutputTokens: needsSkills ? 1024 : useSmart ? 480 : 280, timeoutMs: 9500 }
   );
 
   const resParts: any[] = data?.candidates?.[0]?.content?.parts || [];
 
   let spokenText = '';
-  let detectedCall: GeminiFunctionCall | undefined;
+  const detectedCalls: GeminiFunctionCall[] = [];
 
   for (const part of resParts) {
     if (part.text) {
@@ -815,49 +1055,76 @@ export async function queryGemini(
     }
     const fc = part.functionCall || part.function_call;
     if (fc && fc.name) {
-      detectedCall = {
+      detectedCalls.push({
         name: fc.name,
         args: fc.args || {},
-      };
+      });
     }
   }
 
-  if (detectedCall?.name === 'remember_user_fact') {
-    savePersistentUserMemory({
-      userName: detectedCall.args?.userName || extractedName,
-      fact: detectedCall.args?.fact,
-    });
+  const detectedCall = detectedCalls[0];
+
+  for (const call of detectedCalls) {
+    if (call.name === 'remember_user_fact') {
+      savePersistentUserMemory({
+        userName: call.args?.userName || extractedName,
+        fact: call.args?.fact,
+      });
+    }
   }
 
-  const rememberedName = detectedCall?.args?.userName || extractedName || localStorage.getItem('kibo_user_name') || '';
+  const rememberedName =
+    detectedCalls.find((c) => c.name === 'remember_user_fact')?.args?.userName ||
+    extractedName ||
+    localStorage.getItem('kibo_user_name') ||
+    '';
 
-  const defaultSpeech = detectedCall
-    ? detectedCall.name === 'open_application'
-      ? `Opened ${detectedCall.args.appName || 'app'}.`
-      : detectedCall.name === 'remember_user_fact'
-      ? rememberedName
-        ? `Got it, ${rememberedName}! I'll remember that whenever you start Kibo.`
-        : `Got it! I've saved that to my memory.`
-      : detectedCall.name === 'convert_file'
-      ? `Converting ${detectedCall.args.fileName} to ${String(detectedCall.args.targetFormat || '').toUpperCase()}.`
-      : detectedCall.name === 'start_focus_timer'
-      ? `Started your ${detectedCall.args.mode === 'stopwatch' ? 'stopwatch' : `${detectedCall.args.minutes || 25} minute focus timer`}.`
-      : detectedCall.name === 'build_website'
-      ? `Building website for "${detectedCall.args.topic || 'project'}" using your active skills.`
-      : detectedCall.name === 'compose_email'
-      ? `Composing email${detectedCall.args.recipient ? ` for ${detectedCall.args.recipient}` : ''} with your connected Gmail integration.`
-      : detectedCall.name === 'search_web'
-      ? `Searching ${detectedCall.args.platform || 'the web'} for ${detectedCall.args.query}.`
-      : detectedCall.name === 'system_action'
-      ? 'Done.'
-      : detectedCall.name === 'schedule_routine'
-      ? "Scheduled. I'll run it on time."
-      : detectedCall.name === 'check_calendar'
-      ? 'Checking your schedule.'
-      : detectedCall.name === 'get_scheduled_tasks'
-      ? 'Here are your scheduled tasks.'
-      : 'Done.'
-    : 'Done.';
+  const describeCall = (call: GeminiFunctionCall): string => {
+    if (call.name === 'open_application') return `Opened ${call.args.appName || 'app'}.`;
+    if (call.name === 'remember_user_fact') {
+      return rememberedName
+        ? `Got it, ${rememberedName}! I'll remember that.`
+        : `Got it! Saved to memory.`;
+    }
+    if (call.name === 'convert_file') {
+      return `Converting ${call.args.fileName} to ${String(call.args.targetFormat || '').toUpperCase()}.`;
+    }
+    if (call.name === 'start_focus_timer') {
+      return `Started your ${call.args.mode === 'stopwatch' ? 'stopwatch' : `${call.args.minutes || 25} minute focus timer`}.`;
+    }
+    if (call.name === 'control_media') {
+      const a = String(call.args.action || 'play_pause');
+      if (a === 'next') return 'Skipped to next track.';
+      if (a === 'prev') return 'Back to previous track.';
+      if (a === 'mute') return 'Muted media app.';
+      if (a === 'unmute') return 'Unmuted media app.';
+      if (a === 'volume') return `Set media volume to ${call.args.level ?? 50}%.`;
+      return 'Toggled media playback.';
+    }
+    if (call.name === 'manage_notes') {
+      return call.args.action === 'add' ? 'Saved to your sticky notes.' : 'Here are your notes.';
+    }
+    if (call.name === 'clipboard_action') return 'Copied to your clipboard.';
+    if (call.name === 'build_website') return `Building website for "${call.args.topic || 'project'}".`;
+    if (call.name === 'compose_email') {
+      return `Composing email${call.args.recipient ? ` for ${call.args.recipient}` : ''}.`;
+    }
+    if (call.name === 'search_web') {
+      return `Searching ${call.args.platform || 'the web'} for ${call.args.query}.`;
+    }
+    if (call.name === 'schedule_routine') return "Scheduled. I'll run it on time.";
+    if (call.name === 'check_calendar') return 'Checking your schedule.';
+    if (call.name === 'get_scheduled_tasks') return 'Here are your scheduled tasks.';
+    if (call.name === 'add_todo') return `Added "${call.args.task || 'task'}" to your list.`;
+    return 'Done.';
+  };
+
+  const defaultSpeech =
+    detectedCalls.length > 1
+      ? detectedCalls.map(describeCall).join(' ')
+      : detectedCall
+      ? describeCall(detectedCall)
+      : 'Done.';
 
   const finalSpeech = spokenText.trim() || defaultSpeech;
 
@@ -866,6 +1133,7 @@ export async function queryGemini(
     speech: finalSpeech,
     text: finalSpeech,
     functionCall: detectedCall,
+    functionCalls: detectedCalls,
   };
 }
 

@@ -4,7 +4,7 @@ import { gsap } from 'gsap';
 import { SOUL_SKINS, SoulConfig } from '../lib/soulMath';
 import { SoulCanvas } from '../components/SoulCanvas';
 import { LivingEmberIcon } from '../components/LivingEmberIcon';
-import { queryGemini, cleanDictation, transcribeAudioWithGeminiAPI, askLassoWithGemini, savePersistentUserMemory, extractAndSaveUserMemoryFromInput, tryLocalFastIntent } from '../lib/gemini';
+import { queryGemini, cleanDictation, transcribeAudioWithGeminiAPI, askLassoWithGemini, savePersistentUserMemory, extractAndSaveUserMemoryFromInput, tryLocalFastIntent, ChatHistoryTurn, DesktopContextSnapshot, GeminiFunctionCall } from '../lib/gemini';
 import { soundFX } from '../lib/soundFX';
 import { voiceEngine, KiboVoiceName } from '../lib/voiceEngine';
 import { KiboDropdown } from '../components/KiboDropdown';
@@ -5694,8 +5694,34 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     };
   }, [activeHitboxWidth, activeHitboxHeight]);
 
+  // Live context refs so executeVoiceCommand always reads fresh history & desktop state without stale closures
+  const chatMessagesRef = useRef(chatMessages);
+  useEffect(() => {
+    chatMessagesRef.current = chatMessages;
+  }, [chatMessages]);
+  const stickyNotesRef = useRef(stickyNotes);
+  useEffect(() => {
+    stickyNotesRef.current = stickyNotes;
+  }, [stickyNotes]);
+  const todosRef = useRef(todos);
+  useEffect(() => {
+    todosRef.current = todos;
+  }, [todos]);
+  const osMediaRef = useRef(osMedia);
+  useEffect(() => {
+    osMediaRef.current = osMedia;
+  }, [osMedia]);
+  const timerStateRef = useRef({ isTimerRunning, timerSeconds, stopwatchRunning, stopwatchMs });
+  useEffect(() => {
+    timerStateRef.current = { isTimerRunning, timerSeconds, stopwatchRunning, stopwatchMs };
+  }, [isTimerRunning, timerSeconds, stopwatchRunning, stopwatchMs]);
+  const gameDndRef = useRef({ gameName: gamingShieldState.gameName, gameActive: gamingShieldState.active, dndActive: isDndActive });
+  useEffect(() => {
+    gameDndRef.current = { gameName: gamingShieldState.gameName, gameActive: gamingShieldState.active, dndActive: isDndActive };
+  }, [gamingShieldState.gameName, gamingShieldState.active, isDndActive]);
+
   // =========================================================================
-  // UNIVERSAL GEMINI FUNCTION-CALLING COMMAND EXECUTOR (Zero Hardcoded Keywords!)
+  // UNIVERSAL GEMINI FUNCTION-CALLING COMMAND EXECUTOR (6-Pillar Context + Multi-Tool)
   // =========================================================================
   const executeVoiceCommand = useCallback(
     async (
@@ -5713,6 +5739,15 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         setKiboReply(null);
       }
 
+      // Snapshot prior multi-turn chat history BEFORE appending the new user message
+      const priorHistory: ChatHistoryTurn[] = chatMessagesRef.current
+        .filter((m) => m && m.id !== 'welcome_1' && typeof m.text === 'string' && m.text.trim().length > 0)
+        .slice(-8)
+        .map((m) => ({
+          role: m.role === 'user' ? 'user' : 'model',
+          text: m.text,
+        }));
+
       if (text) {
         appendChatMessage({ role: 'user', text });
       } else {
@@ -5726,7 +5761,68 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       setSoulMode('THINKING');
       setAskWords(text ? text.split(/\s+/) : ['Processing', 'voice...']);
 
+      // Build lightweight <1ms Live Desktop Context Snapshot for Gemini
+      const desktopContext: DesktopContextSnapshot = {
+        localTime: new Date().toLocaleString([], {
+          weekday: 'short',
+          month: 'short',
+          day: 'numeric',
+          hour: 'numeric',
+          minute: '2-digit',
+        }),
+      };
+      try {
+        const pageCtx: any = await (window as any).kiboAPI?.getActivePageContext?.();
+        if (pageCtx) {
+          if (pageCtx.process) desktopContext.activeApp = String(pageCtx.process);
+          if (pageCtx.windowTitle || pageCtx.title) {
+            desktopContext.windowTitle = String(pageCtx.windowTitle || pageCtx.title).slice(0, 140);
+          }
+          if (pageCtx.url) desktopContext.browserUrl = String(pageCtx.url).slice(0, 180);
+          if (pageCtx.clipboardPreview) {
+            desktopContext.clipboardPreview = String(pageCtx.clipboardPreview).slice(0, 340);
+          }
+        }
+      } catch (_) {}
+
+      const curMedia = osMediaRef.current;
+      if (curMedia?.hasSession && curMedia.title) {
+        desktopContext.nowPlaying = `${curMedia.playing ? 'Playing' : 'Paused'} "${curMedia.title}"${
+          curMedia.artist ? ` by ${curMedia.artist}` : ''
+        }${curMedia.source ? ` on ${curMedia.source}` : ''}`;
+        desktopContext.mediaAppVolume = mediaAppVolumeRef.current;
+        desktopContext.mediaAppMuted = mediaAppMuted;
+      }
+      const tState = timerStateRef.current;
+      if (tState.isTimerRunning && tState.timerSeconds > 0) {
+        const m = Math.floor(tState.timerSeconds / 60);
+        const s = tState.timerSeconds % 60;
+        desktopContext.timerStatus = `Running (${m}:${String(s).padStart(2, '0')} left)`;
+      } else if (tState.stopwatchRunning) {
+        desktopContext.timerStatus = `Stopwatch running (${Math.floor(tState.stopwatchMs / 1000)}s)`;
+      }
+      const notesNow = stickyNotesRef.current;
+      if (notesNow && notesNow.length > 0) {
+        desktopContext.stickyNotesSummary = `${notesNow.length} note(s): ${notesNow
+          .slice(0, 4)
+          .map((n) => `"${n.title}" (${(n.body || '').slice(0, 60)})`)
+          .join('; ')}`;
+      }
+      const openTodos = (todosRef.current || []).filter((t) => !t.completed);
+      if (openTodos.length > 0) {
+        desktopContext.todosSummary = `${openTodos.length} open: ${openTodos
+          .slice(0, 4)
+          .map((t) => t.text)
+          .join('; ')}`;
+      }
+      if (gameDndRef.current.gameActive && gameDndRef.current.gameName) {
+        desktopContext.gamingActive = gameDndRef.current.gameName;
+      }
+      desktopContext.dndActive = gameDndRef.current.dndActive;
+
       let fc: any = null;
+      let allCalls: GeminiFunctionCall[] = [];
+      let geminiSucceeded = false;
       let speech = 'Done.';
 
       // Strip assistant wake words and punctuation so patterns like "Kibo, open notes.docx" resolve cleanly
@@ -5737,14 +5833,26 @@ export const KiboApp: React.FC<KiboAppProps> = ({
 
       if (apiKey && apiKey.trim()) {
         try {
-          const res = await queryGemini(cleanCommand || text, apiKey, optionalImage, audioPayload);
+          const res = await queryGemini(cleanCommand || text, apiKey, optionalImage, audioPayload, {
+            history: priorHistory,
+            desktopContext,
+          });
+          geminiSucceeded = true;
           fc = res.functionCall;
+          allCalls =
+            res.functionCalls && res.functionCalls.length > 0
+              ? res.functionCalls
+              : res.functionCall
+              ? [res.functionCall]
+              : [];
           speech = res.speech || 'Done.';
-          if (!fc && (speech.includes('<noise>') || speech.includes('(silence)'))) {
+          if (allCalls.length === 0 && (speech.includes('<noise>') || speech.includes('(silence)'))) {
             setAskNotchPhase('idle');
             setSoulMode('LISTENING');
-            setKiboReply({ bold: "I didn't catch that. Hold and speak clearly." });
-            setTimeout(() => setKiboReply(null), 3000);
+            if (origin !== 'chat') {
+              setKiboReply({ bold: "I didn't catch that. Hold and speak clearly." });
+              setTimeout(() => setKiboReply(null), 3000);
+            }
             return;
           }
         } catch (err: any) {
@@ -5775,6 +5883,215 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         if (!speech || speech === 'Done.') {
           speech = 'Please connect your free Gemini API key in Settings.';
         }
+      }
+
+      // Helper for running individual quick desktop tools (used for BOTH single new tools & multi-tool chains!)
+      const executeQuickTool = async (call: GeminiFunctionCall): Promise<string | null> => {
+        if (call.name === 'control_media') {
+          const act = String(call.args?.action || 'play_pause').toLowerCase();
+          if (act === 'next') {
+            await window.kiboAPI?.mediaControl?.('next');
+            setMediaProgress(0);
+            return 'Skipped to next track.';
+          }
+          if (act === 'prev') {
+            await window.kiboAPI?.mediaControl?.('prev');
+            setMediaProgress(0);
+            return 'Back to previous track.';
+          }
+          if (act === 'mute') {
+            if (!mediaAppMuted) toggleMediaAppMute();
+            return `Muted ${osMediaRef.current?.source || 'media'}.`;
+          }
+          if (act === 'unmute') {
+            if (mediaAppMuted) toggleMediaAppMute();
+            return `Unmuted ${osMediaRef.current?.source || 'media'}.`;
+          }
+          if (act === 'volume') {
+            const lvl = Number(call.args?.level);
+            const clamped = isNaN(lvl) ? 50 : Math.min(100, Math.max(0, Math.round(lvl)));
+            applyMediaAppVolumeChange(clamped);
+            return `Set ${osMediaRef.current?.source || 'media'} volume to ${clamped}%.`;
+          }
+          await toggleMediaPlayback();
+          return 'Toggled playback.';
+        }
+
+        if (call.name === 'manage_notes') {
+          const act = String(call.args?.action || 'add').toLowerCase();
+          if (act === 'list') {
+            const list = stickyNotesRef.current || [];
+            if (list.length === 0) return 'You have no sticky notes right now.';
+            return `Your notes: ${list.slice(0, 5).map((n) => `${n.title}${n.body ? ` - ${n.body.slice(0, 60)}` : ''}`).join(' | ')}.`;
+          }
+          const noteTitle = String(call.args?.title || 'Quick Note').trim().slice(0, 48);
+          const noteBody = String(call.args?.content || '').trim();
+          const accents = [
+            { accent: '#38BDF8', bgTint: 'rgba(56, 189, 248, 0.08)', borderTint: 'rgba(56, 189, 248, 0.28)' },
+            { accent: '#F59E0B', bgTint: 'rgba(245, 158, 11, 0.08)', borderTint: 'rgba(245, 158, 11, 0.28)' },
+            { accent: '#10B981', bgTint: 'rgba(16, 185, 129, 0.08)', borderTint: 'rgba(16, 185, 129, 0.28)' },
+          ];
+          const palette = accents[Date.now() % accents.length];
+          updateStickyNotes((prev) => [
+            {
+              id: `note_${Date.now()}`,
+              title: noteTitle,
+              body: noteBody,
+              accent: palette.accent,
+              bgTint: palette.bgTint,
+              borderTint: palette.borderTint,
+              tasks: [],
+            },
+            ...prev,
+          ]);
+          return `Saved note "${noteTitle}".`;
+        }
+
+        if (call.name === 'clipboard_action') {
+          const clipText = String(call.args?.text || '').trim();
+          if (clipText) {
+            await (window as any).kiboAPI?.writeClipboardText?.(clipText);
+            return 'Copied to your clipboard.';
+          }
+          return null;
+        }
+
+        if (call.name === 'system_action') {
+          const act = String(call.args?.action || '').toLowerCase();
+          const val = String(call.args?.value || '').toLowerCase();
+          if (act === 'dark_mode' || act === 'light_mode') {
+            const wantDark = act === 'dark_mode' ? val !== 'off' : val === 'off';
+            setSystemDarkMode(wantDark);
+            window.kiboAPI?.toggleSystemDarkMode(wantDark).catch(() => {});
+            return `${wantDark ? 'Dark' : 'Light'} mode enabled.`;
+          }
+          if (act === 'night_light') {
+            const wantOn = val !== 'off';
+            setNightLight(wantOn);
+            window.kiboAPI?.toggleNightLight?.(wantOn, nightLightStrength).catch(() => {});
+            return `Night light turned ${wantOn ? 'on' : 'off'}.`;
+          }
+          if (act === 'volume') {
+            const num = parseInt(val, 10);
+            if (!isNaN(num)) applyUserVolumeChange(num);
+            return !isNaN(num) ? `System volume set to ${num}%.` : null;
+          }
+          if (act === 'mute') {
+            const wantMute = val !== 'off';
+            setIsMuted(wantMute);
+            window.kiboAPI?.setMute?.(wantMute).catch(() => {});
+            return wantMute ? 'System muted.' : 'System unmuted.';
+          }
+          if (act === 'lock' || act === 'sleep') {
+            window.kiboAPI?.powerAction(act as 'lock' | 'sleep').catch(() => {});
+            return act === 'lock' ? 'Locking PC.' : 'Putting PC to sleep.';
+          }
+        }
+
+        if (call.name === 'start_focus_timer') {
+          if (call.args?.mode === 'stopwatch') {
+            setFocusSubMode('stopwatch');
+            setStopwatchMs(0);
+            setStopwatchLaps([]);
+            setStopwatchRunning(true);
+            return 'Stopwatch started.';
+          }
+          const mins = call.args?.minutes ? Number(call.args.minutes) : 25;
+          const totalSecs = Math.max(5, Math.round(mins * 60));
+          setFocusSubMode('timer');
+          setTimerTotalSeconds(totalSecs);
+          setTimerSeconds(totalSecs);
+          setTimerAlarmRinging(false);
+          setIsTimerSessionActive(true);
+          setIsTimerRunning(true);
+          return `Started a ${Math.round(mins)} minute focus timer.`;
+        }
+
+        if (call.name === 'add_todo') {
+          const taskText = String(call.args?.task || '').trim();
+          if (taskText) {
+            setTodos((prev) => [...prev, { id: Date.now() + Math.floor(Math.random() * 999), text: taskText, completed: false }]);
+            return `Added "${taskText}" to your tasks.`;
+          }
+        }
+
+        if (call.name === 'schedule_routine') {
+          const title = String(call.args?.title || text);
+          const timeLabel = String(call.args?.timeLabel || 'Scheduled · Autopilot');
+          setRoutines((prev) => [{ id: Date.now(), title, timeLabel, command: text }, ...prev]);
+          return `Scheduled "${title}".`;
+        }
+
+        if (call.name === 'open_application') {
+          const appName = String(call.args?.appName || '').trim();
+          if (appName) {
+            window.kiboAPI?.openApp(appName);
+            return `Opened ${appName}.`;
+          }
+        }
+
+        if (call.name === 'search_web') {
+          const query = String(call.args?.query || '').trim();
+          const plat = String(call.args?.platform || 'google').toLowerCase();
+          if (query) {
+            const urlMap: Record<string, string> = {
+              youtube: `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`,
+              reddit: `https://www.reddit.com/search/?q=${encodeURIComponent(query)}`,
+              amazon: `https://www.amazon.com/s?k=${encodeURIComponent(query)}`,
+              github: `https://github.com/search?q=${encodeURIComponent(query)}`,
+              wikipedia: `https://en.wikipedia.org/w/index.php?search=${encodeURIComponent(query)}`,
+              spotify: `https://open.spotify.com/search/${encodeURIComponent(query)}`,
+              twitch: `https://www.twitch.tv/search?term=${encodeURIComponent(query)}`,
+              twitter: `https://x.com/search?q=${encodeURIComponent(query)}`,
+              maps: `https://www.google.com/maps/search/${encodeURIComponent(query)}`,
+              netflix: `https://www.netflix.com/search?q=${encodeURIComponent(query)}`,
+              tiktok: `https://www.tiktok.com/search?q=${encodeURIComponent(query)}`,
+              google: `https://www.google.com/search?q=${encodeURIComponent(query)}`,
+            };
+            window.kiboAPI?.openUrl(urlMap[plat] || urlMap.google);
+            return `Searching ${plat} for ${query}.`;
+          }
+        }
+
+        if (call.name === 'play_spotify') {
+          const q = String(call.args?.query || '').trim();
+          const isLiked = call.args?.targetType === 'liked_songs';
+          if (window.kiboAPI?.playSpotify) {
+            await window.kiboAPI.playSpotify(isLiked ? 'Liked Songs' : q || 'Spotify', isLiked ? 'liked_songs' : 'track_or_artist');
+          }
+          return `Playing ${isLiked ? 'Liked Songs' : q || 'Spotify'} on Spotify.`;
+        }
+
+        if (call.name === 'remember_user_fact') {
+          const learnedName = call.args?.userName ? String(call.args.userName).trim() : '';
+          const learnedFact = call.args?.fact ? String(call.args.fact).trim() : '';
+          if (learnedName) setUserName(learnedName);
+          savePersistentUserMemory({ userName: learnedName || undefined, fact: learnedFact || undefined });
+          return learnedName ? `Remembered ${learnedName}.` : 'Saved to memory.';
+        }
+
+        return null;
+      };
+
+      // 00. Multi-Tool Chaining (e.g. "turn on dark mode, start a 25 min timer, and mute Spotify")
+      if (allCalls.length > 1) {
+        const summaries: string[] = [];
+        for (const call of allCalls) {
+          const resText = await executeQuickTool(call);
+          if (resText) summaries.push(resText);
+        }
+        if (summaries.length > 0) {
+          const combined = speech && speech !== 'Done.' ? speech : summaries.join(' ');
+          showReplyWithSpeech(combined);
+          return;
+        }
+      }
+
+      // 00-NEW. Single-call native handlers for Media Control, Sticky Notes, and Clipboard Copy
+      if (fc && (fc.name === 'control_media' || fc.name === 'manage_notes' || fc.name === 'clipboard_action')) {
+        const resText = await executeQuickTool(fc);
+        showReplyWithSpeech(speech && speech !== 'Done.' ? speech : resText || 'Done.');
+        return;
       }
 
       // 00. Persistent User Name & Memory ("My name is Raahim", "Call me Raahim", or Gemini's remember_user_fact tool)
@@ -6022,14 +6339,16 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       }
 
       // Dedicated Spotify Playback Handler (Desktop App Priority #1 -> Web Fallback #2)
+      // Never hijack conversational questions about Spotify when Gemini already responded with no tool!
       const isSpotifyPlayIntent =
         fc?.name === 'play_spotify' ||
         (fc?.name === 'search_web' && String(fc?.args?.platform || '').toLowerCase() === 'spotify') ||
-        (lower.includes('spotify') &&
-          !lower.startsWith('close ') &&
-          !lower.startsWith('quit ') &&
-          !/^(open|launch)\s+spotify$/i.test(lower)) ||
-        /\bplay\s+(my\s+)?liked\s+songs\b/i.test(lower);
+        (!geminiSucceeded &&
+          ((lower.includes('spotify') &&
+            !lower.startsWith('close ') &&
+            !lower.startsWith('quit ') &&
+            !/^(open|launch)\s+spotify$/i.test(lower)) ||
+            /\bplay\s+(my\s+)?liked\s+songs\b/i.test(lower)));
 
       if (isSpotifyPlayIntent) {
         let rawTarget =
@@ -6418,21 +6737,21 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       const isAskingCalendarOrSchedule =
         fc?.name === 'check_calendar' ||
         fc?.name === 'get_scheduled_tasks' ||
-        lower.includes('class') ||
-        lower.includes('calendar') ||
-        lower.includes('scheduled task') ||
-        lower.includes('what are my tasks') ||
-        lower.includes('show tasks') ||
-        lower.includes('show my tasks') ||
-        lower.includes('list tasks') ||
-        lower.includes('show routines') ||
-        lower.includes('what are my routines') ||
-        lower.includes('my routines') ||
-        lower.includes('check schedule') ||
-        lower.includes('view schedule') ||
-        lower.includes('what is scheduled') ||
-        lower.includes('what is on my schedule') ||
-        lower.includes('my schedule');
+        (!geminiSucceeded &&
+          (lower.includes('calendar') ||
+            lower.includes('scheduled task') ||
+            lower.includes('what are my tasks') ||
+            lower.includes('show tasks') ||
+            lower.includes('show my tasks') ||
+            lower.includes('list tasks') ||
+            lower.includes('show routines') ||
+            lower.includes('what are my routines') ||
+            lower.includes('my routines') ||
+            lower.includes('check schedule') ||
+            lower.includes('view schedule') ||
+            lower.includes('what is scheduled') ||
+            lower.includes('what is on my schedule') ||
+            lower.includes('my schedule')));
 
       let scheduleFetchedFromGoogle = false;
       let scheduleDayLabel = 'upcoming';
@@ -6502,7 +6821,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
             speech = `You have no ${itemType} scheduled for ${scheduleDayLabel}.`;
           }
         }
-      } else if (!fc) {
+      } else if (!fc && !geminiSucceeded) {
         if (lower.includes('night light') || lower.includes('nightlight') || lower.includes('blue light')) {
           const wantOn = !lower.includes('off');
           fc = { name: 'system_action', args: { action: 'night_light', value: wantOn ? 'on' : 'off' } };
@@ -6557,7 +6876,9 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       setAskNotchPhase('idle');
       setAskWords([]);
       setSoulMode('TALKING');
-      setKiboReply({ bold: speech });
+      if (origin !== 'chat' && !isExpandedRef.current) {
+        setKiboReply({ bold: speech });
+      }
 
       if (fc) {
         if (fc.name === 'check_calendar' || fc.name === 'get_scheduled_tasks') {
@@ -6691,7 +7012,18 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         showReplyWithSpeech('Done.');
       }
     },
-    [apiKey, nightLightStrength, applyUserVolumeChange, routines, speakAsKibo]
+    [
+      apiKey,
+      nightLightStrength,
+      applyUserVolumeChange,
+      applyMediaAppVolumeChange,
+      toggleMediaAppMute,
+      toggleMediaPlayback,
+      mediaAppMuted,
+      updateStickyNotes,
+      routines,
+      speakAsKibo,
+    ]
   );
 
   const startLiveVoiceAsk = useCallback(() => {
