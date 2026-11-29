@@ -4,7 +4,7 @@ import { gsap } from 'gsap';
 import { SOUL_SKINS, SoulConfig } from '../lib/soulMath';
 import { SoulCanvas } from '../components/SoulCanvas';
 import { LivingEmberIcon } from '../components/LivingEmberIcon';
-import { queryGemini, cleanDictation, transcribeAudioWithGeminiAPI, askLassoWithGemini, savePersistentUserMemory, tryLocalFastIntent } from '../lib/gemini';
+import { queryGemini, cleanDictation, transcribeAudioWithGeminiAPI, askLassoWithGemini, savePersistentUserMemory, extractAndSaveUserMemoryFromInput, tryLocalFastIntent } from '../lib/gemini';
 import { soundFX } from '../lib/soundFX';
 import { voiceEngine, KiboVoiceName } from '../lib/voiceEngine';
 import { KiboDropdown } from '../components/KiboDropdown';
@@ -63,7 +63,7 @@ declare global {
         autoClicked?: boolean;
       }>;
       setAgentDockActive?: (active: boolean | { active: boolean; isHovered?: boolean }, isHovered?: boolean) => void;
-      setOverlaySurface?: (fullscreen: boolean, lowMemory: boolean) => void;
+      setOverlaySurface?: (fullscreen: boolean, lowMemory: boolean, surfaceMode?: 'tucked' | 'notch' | 'fullscreen') => void;
       setExpanded: (expanded: boolean, height?: number) => void;
       minimize: () => void;
       close: () => void;
@@ -5720,15 +5720,10 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         }
       }
 
-      // 00. Persistent User Name & Memory ("I'm Raahim", "My name is Raahim", or Gemini's remember_user_fact tool)
-      const nameQuickMatch = text.match(/\b(?:i\s+am|i'm|im|my\s+name\s+is|call\s+me)\s+([A-Z][a-zA-Z0-9_-]{1,22})\b/i);
-      if (nameQuickMatch?.[1]) {
-        const cleanName = nameQuickMatch[1].trim();
-        const banned = ['kibo', 'ready', 'back', 'here', 'working', 'trying', 'going', 'looking', 'asking', 'talking', 'good', 'fine', 'okay', 'tired', 'happy'];
-        if (!banned.includes(cleanName.toLowerCase())) {
-          setUserName(cleanName);
-          savePersistentUserMemory({ userName: cleanName });
-        }
+      // 00. Persistent User Name & Memory ("My name is Raahim", "Call me Raahim", or Gemini's remember_user_fact tool)
+      const { extractedName } = extractAndSaveUserMemoryFromInput(text);
+      if (extractedName) {
+        setUserName(extractedName);
       }
       if (fc?.name === 'remember_user_fact') {
         const learnedName = fc.args?.userName ? String(fc.args.userName).trim() : '';
@@ -8716,9 +8711,9 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     </>
   );
 
-  // Dynamically keep the native WebView2 window compact (960x580 top-center) during normal notch usage
-  // and only expand to full-screen when a full-screen or bottom-of-screen overlay is actually visible.
-  // Never resize the window while chatting inside the expanded notch (prevents any horizontal jump).
+  // Keep x=0 and full screen width fixed (so the centered notch can NEVER shift horizontally),
+  // and dynamically trim ONLY height: tucked (160px) -> notch (580px) -> fullscreen (sh-2).
+  // Growing height happens immediately (0ms); shrinking waits 360ms so collapse animations never clip.
   const hasBottomVoiceOverlay =
     !isExpanded &&
     !showCompanionWindow &&
@@ -8744,12 +8739,31 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     !isFileDraggingOverNotch &&
     !showProactiveBanner &&
     !showNotchNotification &&
+    !contextCard &&
     (isTucked || bootPhase === 'sleeping' || isCinemaMode);
+
+  const desiredSurfaceMode: 'tucked' | 'notch' | 'fullscreen' = needsFullscreenOverlay
+    ? 'fullscreen'
+    : isIdleLowMemSurface
+    ? 'tucked'
+    : 'notch';
+  const lastSurfaceRankRef = useRef<number>(0);
 
   useEffect(() => {
     if (isSettingsOnlyWindow) return;
-    window.kiboAPI?.setOverlaySurface?.(needsFullscreenOverlay, isIdleLowMemSurface);
-  }, [isSettingsOnlyWindow, needsFullscreenOverlay, isIdleLowMemSurface]);
+    const rank = desiredSurfaceMode === 'fullscreen' ? 2 : desiredSurfaceMode === 'notch' ? 1 : 0;
+    const isShrinking = rank < lastSurfaceRankRef.current;
+    if (!isShrinking) {
+      lastSurfaceRankRef.current = rank;
+      window.kiboAPI?.setOverlaySurface?.(needsFullscreenOverlay, isIdleLowMemSurface, desiredSurfaceMode);
+      return;
+    }
+    const timer = setTimeout(() => {
+      lastSurfaceRankRef.current = rank;
+      window.kiboAPI?.setOverlaySurface?.(needsFullscreenOverlay, isIdleLowMemSurface, desiredSurfaceMode);
+    }, 360);
+    return () => clearTimeout(timer);
+  }, [isSettingsOnlyWindow, needsFullscreenOverlay, isIdleLowMemSurface, desiredSurfaceMode]);
 
   return (
     <div

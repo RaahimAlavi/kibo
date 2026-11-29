@@ -67,8 +67,8 @@ export function initTauriBridge(): void {
           : { active: Boolean(active), isHovered: Boolean(isHovered) };
       invoke('set_agent_dock_active', payload).catch(() => {});
     },
-    setOverlaySurface: (fullscreen: boolean, lowMemory: boolean) => {
-      invoke('set_overlay_surface', { fullscreen, lowMemory }).catch(() => {});
+    setOverlaySurface: (fullscreen: boolean, lowMemory: boolean, surfaceMode?: 'tucked' | 'notch' | 'fullscreen') => {
+      invoke('set_overlay_surface', { fullscreen, lowMemory, surfaceMode }).catch(() => {});
     },
     setExpanded: (_expanded: boolean, _height?: number) => {},
     minimize: () => {

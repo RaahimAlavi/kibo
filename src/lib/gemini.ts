@@ -138,14 +138,19 @@ export function savePersistentUserMemory(patch: { userName?: string; fact?: stri
 export function extractAndSaveUserMemoryFromInput(userPrompt: string): { extractedName?: string } {
   if (!userPrompt) return {};
   const text = userPrompt.trim();
+  // Only regex-extract on unambiguous explicit name statements (never bare "I'm <word>" which false-triggers
+  // on "I'm doing great", "I'm hungry", etc. - Gemini's remember_user_fact tool handles natural intros).
   const namePatterns = [
-    /\b(?:my name is|i am|i'm|im|call me)\s+([A-Z][a-zA-Z]{1,22})(?:\b|[.,!?]|$)/i,
+    /\b(?:my\s+name\s+is|change\s+my\s+name\s+to|set\s+my\s+name\s+to)\s+([a-zA-Z]{2,22})(?:\b|[.,!?]|$)/i,
+    /\b(?:you\s+can\s+call\s+me|call\s+me)\s+([a-zA-Z]{2,22})(?:\b|[.,!?]|$)/i,
   ];
   const stopWords = new Set([
-    'going', 'trying', 'looking', 'working', 'ready', 'here', 'back', 'good', 'fine',
-    'happy', 'sad', 'tired', 'using', 'asking', 'talking', 'testing', 'building',
-    'converting', 'playing', 'watching', 'listening', 'running', 'opening', 'having',
-    'doing', 'making', 'wondering', 'not', 'sure', 'sorry', 'kibo',
+    'going', 'trying', 'looking', 'working', 'ready', 'here', 'back', 'good', 'great', 'fine',
+    'happy', 'sad', 'tired', 'using', 'asking', 'talking', 'testing', 'building', 'feeling',
+    'converting', 'playing', 'watching', 'listening', 'running', 'opening', 'having', 'getting',
+    'doing', 'making', 'wondering', 'not', 'sure', 'sorry', 'kibo', 'later', 'soon', 'tomorrow',
+    'tonight', 'now', 'when', 'maybe', 'please', 'something', 'anything', 'up', 'in', 'out',
+    'off', 'on', 'over', 'there', 'home', 'again', 'crazy', 'stupid', 'weird', 'dumb', 'bro',
   ]);
   for (const rx of namePatterns) {
     const m = text.match(rx);

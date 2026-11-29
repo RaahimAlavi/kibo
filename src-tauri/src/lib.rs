@@ -104,7 +104,7 @@ const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSma
 static SHORTCUTS: Lazy<Mutex<ShortcutsConfig>> =
     Lazy::new(|| Mutex::new(ShortcutsConfig::default()));
 
-static OVERLAY_SURFACE: Lazy<Mutex<(Option<bool>, Option<bool>)>> =
+static OVERLAY_SURFACE: Lazy<Mutex<(Option<String>, Option<bool>)>> =
     Lazy::new(|| Mutex::new((None, None)));
 
 fn set_webview_memory_low(win: &tauri::WebviewWindow, low: bool) {
@@ -131,25 +131,23 @@ fn set_webview_memory_low(win: &tauri::WebviewWindow, low: bool) {
     }
 }
 
-fn apply_overlay_geometry(win: &tauri::WebviewWindow, fullscreen: bool) {
+fn apply_overlay_geometry(win: &tauri::WebviewWindow, mode: &str) {
     let (sw, sh) = win32::get_primary_screen_size();
     let scale = win.scale_factor().unwrap_or(1.0);
-    let (pos_x, target_w, target_h) = if fullscreen {
-        (0, sw, (sh - 2).max(600))
-    } else {
-        // Compact centered top-notch window (960x580 logical px) avoids allocating a full-screen
-        // 1080p/1440p/4K transparent DirectComposition GPU swap chain during normal notch usage.
-        let tw = ((960.0 * scale).round() as i32).min(sw).max(480);
-        let th = ((580.0 * scale).round() as i32).min((sh - 2).max(320)).max(320);
-        let px = ((sw - tw) / 2).max(0);
-        (px, tw, th)
+    // Keep x = 0, y = 0, and width = sw FIXED forever so local x = sw/2 is ALWAYS screen x = sw/2.
+    // Resizing ONLY the bottom edge (height) makes it mathematically impossible for the notch to
+    // ever shift left or right during DWM/WebView2 frames, while keeping idle GPU surface tiny (sw x 160).
+    let target_h = match mode {
+        "fullscreen" => (sh - 2).max(600),
+        "notch" => ((580.0 * scale).round() as i32).min((sh - 2).max(320)).max(320),
+        _ => ((160.0 * scale).round() as i32).min((sh - 2).max(120)).max(120),
     };
 
     if let Ok(hwnd) = win.hwnd() {
-        win32::set_window_rect_atomic(hwnd.0 as isize, pos_x, 0, target_w, target_h);
+        win32::set_window_rect_atomic(hwnd.0 as isize, 0, 0, sw, target_h);
     } else {
-        let _ = win.set_position(tauri::PhysicalPosition::new(pos_x, 0));
-        let _ = win.set_size(tauri::PhysicalSize::new(target_w as u32, target_h as u32));
+        let _ = win.set_position(tauri::PhysicalPosition::new(0, 0));
+        let _ = win.set_size(tauri::PhysicalSize::new(sw as u32, target_h as u32));
     }
 }
 
@@ -310,11 +308,25 @@ fn set_agent_dock_active(active: bool, is_hovered: Option<bool>) {
 }
 
 #[tauri::command]
-fn set_overlay_surface(app: AppHandle, fullscreen: bool, low_memory: bool) {
+fn set_overlay_surface(
+    app: AppHandle,
+    fullscreen: bool,
+    low_memory: bool,
+    surface_mode: Option<String>,
+) {
+    let mode = surface_mode.unwrap_or_else(|| {
+        if fullscreen {
+            "fullscreen".to_string()
+        } else if low_memory {
+            "tucked".to_string()
+        } else {
+            "notch".to_string()
+        }
+    });
     let (size_changed, mem_changed) = if let Ok(mut st) = OVERLAY_SURFACE.lock() {
-        let sc = st.0 != Some(fullscreen);
+        let sc = st.0.as_deref() != Some(mode.as_str());
         let mc = st.1 != Some(low_memory);
-        st.0 = Some(fullscreen);
+        st.0 = Some(mode.clone());
         st.1 = Some(low_memory);
         (sc, mc)
     } else {
@@ -322,7 +334,7 @@ fn set_overlay_surface(app: AppHandle, fullscreen: bool, low_memory: bool) {
     };
     if let Some(win) = app.get_webview_window("main") {
         if size_changed {
-            apply_overlay_geometry(&win, fullscreen);
+            apply_overlay_geometry(&win, &mode);
         }
         if mem_changed {
             set_webview_memory_low(&win, low_memory);
@@ -1311,10 +1323,10 @@ pub fn run() {
                 .unwrap_or(false);
 
             if let Some(win) = app.get_webview_window("main") {
-                let start_fullscreen = !already_onboarded;
-                apply_overlay_geometry(&win, start_fullscreen);
+                let start_mode = if already_onboarded { "tucked" } else { "fullscreen" };
+                apply_overlay_geometry(&win, start_mode);
                 if let Ok(mut st) = OVERLAY_SURFACE.lock() {
-                    *st = (Some(start_fullscreen), Some(already_onboarded));
+                    *st = (Some(start_mode.to_string()), Some(already_onboarded));
                 }
                 let _ = win.set_always_on_top(true);
                 if let Ok(hwnd) = win.hwnd() {
