@@ -1435,8 +1435,18 @@ const DEFAULT_KIBO_SKILLS: KiboSkillItem[] = [
   {
     id: 'skill_frontend_taste',
     name: 'design-taste-frontend (SKILL.md)',
-    description: 'High-craft agency web design system: Figtree typography, editorial bento grids, hardware-accelerated motion, and zero generic AI slop when building websites.',
-    content: `# Frontend Design Taste Skill\n- Use Figtree typography, crisp 1px borders, balanced whitespace, and dark obsidian or warm ivory editorial palettes.\n- Avoid generic gradients, cluttered nested cards, or placeholder text.\n- Include interactive micro-states, responsive bento layouts, and complete production-ready HTML/CSS/JS.`,
+    description: 'Anti-slop studio frontend system: bespoke art direction, editorial typography, zero generic AI purple gradients, and 100% real working interactivity on every button and control.',
+    content: `# Frontend Design Taste & Real Interactivity Skill (v2)
+## 1. Visual Craft (Anti-AI-Slop)
+- NEVER default to generic purple-indigo neon glows on black/navy, Inter/Roboto system defaults, cookie-cutter 3-column emoji icon grids, or placeholder Lorem Ipsum.
+- Pick a deliberate, domain-authentic art direction BEFORE writing HTML: e.g. warm architectural ivory/charcoal editorial, Swiss brutalist grid, monochrome matte studio, or tactile arcade HUD.
+- Pair a distinctive Google Fonts display face (Instrument Serif, Syne, Space Grotesk, Bricolage Grotesque, Plus Jakarta Sans, or JetBrains Mono) with a clean body face and tight display tracking.
+- Enforce spacious whitespace, crisp 1px hairlines, subtle elevation, and restrained 1-accent color discipline.
+
+## 2. 100% Working Interactivity (Zero Dead UI)
+- EVERY SINGLE <button>, nav link, filter tab, toggle, modal, form, and interactive control MUST be wired with real addEventListener JavaScript inside a classic non-module <script> right before </body>.
+- NEVER use <script type="module"> with external/bare ES imports (local file:// preview blocks ES module CORS).
+- For interactive games or apps: build a full-viewport 100vw x 100vh live playable Canvas / Three.js experience with real requestAnimationFrame loop, WASD/Arrow/Space + Mouse controls, working Start/Pause/Restart buttons, score HUD, particle feedback, and synthesized Web Audio SFX.`,
     enabled: true,
     builtIn: true,
   },
@@ -1956,6 +1966,15 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         setVolumeHudEnabled(stored.kibo_volume_hud_enabled);
         localStorage.setItem('kibo_volume_hud_enabled', stored.kibo_volume_hud_enabled ? 'true' : 'false');
       }
+      if (Array.isArray(stored.kibo_skills_list) && stored.kibo_skills_list.length > 0) {
+        const upgraded = stored.kibo_skills_list.map((s: KiboSkillItem) =>
+          s && s.id === 'skill_frontend_taste' && String(s.content || '').startsWith('# Frontend Design Taste Skill\n')
+            ? { ...s, description: DEFAULT_KIBO_SKILLS[0].description, content: DEFAULT_KIBO_SKILLS[0].content }
+            : s
+        );
+        setSkillsList(upgraded);
+        localStorage.setItem('kibo_skills_list', JSON.stringify(upgraded));
+      }
       // Auto-skip onboarding if user already completed setup or already has a saved Gemini key on disk
       const alreadyConfigured =
         stored.kibo_onboarded_v1 === true ||
@@ -2313,6 +2332,10 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       if (typeof patch.kibo_volume_hud_enabled === 'boolean') {
         setVolumeHudEnabled(patch.kibo_volume_hud_enabled);
         localStorage.setItem('kibo_volume_hud_enabled', patch.kibo_volume_hud_enabled ? 'true' : 'false');
+      }
+      if (Array.isArray(patch.kibo_skills_list) && patch.kibo_skills_list.length > 0) {
+        setSkillsList(patch.kibo_skills_list);
+        localStorage.setItem('kibo_skills_list', JSON.stringify(patch.kibo_skills_list));
       }
     };
 
@@ -3063,7 +3086,16 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       const saved = localStorage.getItem('kibo_skills_list');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          // Auto-upgrade legacy 3-line built-in design skill while preserving any user edits or imported skills
+          const migrated = parsed.map((s: KiboSkillItem) =>
+            s && s.id === 'skill_frontend_taste' && String(s.content || '').startsWith('# Frontend Design Taste Skill\n')
+              ? { ...s, description: DEFAULT_KIBO_SKILLS[0].description, content: DEFAULT_KIBO_SKILLS[0].content }
+              : s
+          );
+          localStorage.setItem('kibo_skills_list', JSON.stringify(migrated));
+          return migrated;
+        }
       }
     } catch (_) {}
     localStorage.setItem('kibo_skills_list', JSON.stringify(DEFAULT_KIBO_SKILLS));
@@ -3079,6 +3111,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       const next = updater(prev);
       try {
         localStorage.setItem('kibo_skills_list', JSON.stringify(next));
+        (window as any).kiboAPI?.saveStoredSettings?.({ kibo_skills_list: next });
       } catch (_) {}
       return next;
     });
@@ -5872,7 +5905,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       const needsOnDeviceScreenScan =
         needsVisualCapture ||
         (promptForScan.length > 0 &&
-          /\b(?:this\s+error|error\s+message|what\s+does\s+(?:this|it)\s+say|what(?:'s| is)\s+(?:open|showing|happening|wrong\s+here|this\s+page|this\s+window)|summarize\s+(?:this|the\s+page|the\s+screen|what\s+i'?m\s+reading)|what\s+buttons?|visible\s+on\s+screen)\b/i.test(
+          /\b(?:this\s+error|error\s+message|what\s+does\s+(?:this|it)\s+say|where\s+does\s+it\s+say|where\s+do\s+you\s+see|where\s+can\s+i\s+(?:see|find)|where\s+is|where'?s|what(?:'s| is)\s+(?:open|showing|happening|wrong\s+here|this\s+page|this\s+window)|summarize\s+(?:this|the\s+page|the\s+screen|what\s+i'?m\s+reading)|what\s+buttons?|visible\s+on\s+screen)\b/i.test(
             promptForScan
           ));
 
@@ -6351,6 +6384,11 @@ export const KiboApp: React.FC<KiboAppProps> = ({
           lower.includes('save to inspo') ||
           lower.includes('add to inspiration'));
 
+      const isExplicitNewWebsiteBuild =
+        /\b(make|create|build|generate|design|code)\s+(me\s+)?(a\s+|an\s+|another\s+|new\s+)([a-z0-9_-]+\s+)*(website|webpage|landing\s*page|site|portfolio|saas|web\s*game|game\s+website|interactive\s+game|playable\s+game)\b/i.test(
+          lower
+        );
+
       const isBuildWebsite =
         !isNotionDatabaseTask &&
         !isClonePage &&
@@ -6362,6 +6400,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         !lower.includes('save') &&
         !lower.includes('in notion') &&
         (fc?.name === 'build_website' ||
+          isExplicitNewWebsiteBuild ||
           /\b(make|create|build|generate|design|code)\s+(me\s+)?(a\s+|an\s+|the\s+)?([a-z0-9_-]+\s+)*(website|webpage|landing\s*page|site|portfolio|saas)\b/i.test(
             lower
           ));
@@ -6399,8 +6438,10 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         !isNotionDatabaseTask &&
         !isClonePage &&
         !isSaveInspo &&
+        !isExplicitNewWebsiteBuild &&
+        fc?.name !== 'build_website' &&
         hasGeneratedWebsite &&
-        /\b(change|edit|update|modify|replace|remove|add\s+a|add\s+an|make\s+the|in\s+the\s+website|on\s+the\s+website|on\s+the\s+page|to\s+the\s+page|to\s+the\s+landing\s+page|previous\s+page|that\s+website)\b/i.test(
+        /\b(change|edit|update|modify|replace|remove|fix\s+the|add\s+a|add\s+an|make\s+the\s+(?:header|hero|footer|background|color|button|text|font|page|site)|previous\s+page|that\s+website|existing\s+(?:website|page)|current\s+(?:website|page))\b/i.test(
           lower
         ) &&
         !lower.includes('night light') &&
@@ -6708,7 +6749,17 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         return null;
       };
 
-      const priorityWebSearch = detectPriorityWebSearch();
+      const mentionsAnyWebPlatform = /\b(youtube|you\s+tube|google|reddit|amazon|github|wikipedia|wiki|twitch|twitter|netflix|tiktok|spotify)\b/i.test(lower);
+
+      // Explicit screen-pointer questions ("where does it say Fortnite", "where is Settings", "point to X")
+      // MUST run BEFORE priorityWebSearch so old chat history never hijacks them into a Google search!
+      const isExplicitScreenPointer =
+        !mentionsAnyWebPlatform &&
+        /\b(where\s+does\s+it\s+say|where\s+do\s+you\s+see|where\s+can\s+i\s+(?:see|find)|where\s+is|where'?s|point\s+to|point\s+at|point\s+out|locate\s+.+\s+on\s+(?:my\s+)?(?:screen|desktop)|find\s+.+\s+on\s+(?:my\s+)?(?:screen|desktop)|spot\s+.+\s+on\s+(?:my\s+)?screen)\b/i.test(
+          lower
+        );
+
+      const priorityWebSearch = isExplicitScreenPointer ? null : detectPriorityWebSearch();
       if (priorityWebSearch) {
         const spokenReply = `Searching ${priorityWebSearch.label} for ${priorityWebSearch.query}.`;
         setAskNotchPhase('idle');
@@ -6735,19 +6786,19 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         return;
       }
 
-      const mentionsAnyWebPlatform = /\b(youtube|you\s+tube|google|reddit|amazon|github|wikipedia|wiki|twitch|twitter|netflix|tiktok|spotify)\b/i.test(lower);
       const isFindOrPoint =
         !mentionsAnyWebPlatform &&
         (fc?.name === 'find_and_point' ||
-          (fc?.name === 'computer_action' && /\b(find|where|point|locate|spot)\b/i.test(fc?.args?.task || '')) ||
-          /\b(where\s+is|where's|point\s+to|point\s+at|point\s+out|locate\s+.+\s+on\s+(?:my\s+)?(?:screen|desktop)|find\s+.+\s+on\s+(?:my\s+)?(?:screen|desktop)|spot\s+.+\s+on\s+(?:my\s+)?screen)\b/i.test(lower));
+          isExplicitScreenPointer ||
+          (fc?.name === 'computer_action' && /\b(find|where|point|locate|spot)\b/i.test(fc?.args?.task || '')));
 
       if (isFindOrPoint) {
-        let queryTarget = fc?.args?.target || (fc?.name === 'computer_action' ? fc?.args?.task : '') || '';
+        let queryTarget = fc?.name === 'find_and_point' ? fc?.args?.target || '' : '';
         if (!queryTarget) {
           queryTarget = text
             .replace(/^(can\s+you\s+|could\s+you\s+|please\s+|kibo\s+|hey\s+kibo\s+|help\s+me\s+)+/i, '')
-            .replace(/^(find|where\s+is|where's|point\s+to|point\s+at|point\s+out|point|locate|show\s+me\s+where|show\s+me\s+the|show\s+me|spot|look\s+for|search\s+for)\s+/i, '')
+            .replace(/^(?:where\s+does\s+it\s+say|where\s+do\s+you\s+see|where\s+can\s+i\s+(?:see|find)|find|where\s+is|where'?s|point\s+to|point\s+at|point\s+out|point|locate|show\s+me\s+where|show\s+me\s+the|show\s+me|spot|look\s+for|search\s+for)\s+/i, '')
+            .replace(/\s+(?:on\s+(?:my\s+)?(?:screen|desktop)|on|here|right\s+now)$/i, '')
             .replace(/^(the|a|an)\s+/i, '')
             .replace(/[?.!]+$/g, '')
             .trim();
@@ -9243,19 +9294,17 @@ export const KiboApp: React.FC<KiboAppProps> = ({
 
   useEffect(() => {
     if (isSettingsOnlyWindow) return;
-    const rank = desiredSurfaceMode === 'fullscreen' ? 2 : desiredSurfaceMode === 'notch' ? 1 : 0;
-    const isShrinking = rank < lastSurfaceRankRef.current;
-    if (!isShrinking) {
-      lastSurfaceRankRef.current = rank;
+    // ALWAYS expand immediately (0ms) for 'notch' or 'fullscreen' so the WebView2 viewport
+    // can NEVER clip an open Chat/notch panel at 160px; only debounce shrinking down to idle 'tucked'.
+    if (desiredSurfaceMode !== 'tucked') {
+      lastSurfaceRankRef.current = desiredSurfaceMode === 'fullscreen' ? 2 : 1;
       window.kiboAPI?.setOverlaySurface?.(needsFullscreenOverlay, isIdleLowMemSurface, desiredSurfaceMode);
       return;
     }
-    // Wait until collapse animation + immediate re-hover window pass before shrinking HWND & hinting LOW memory
-    const shrinkDelayMs = desiredSurfaceMode === 'tucked' ? 4000 : 650;
     const timer = setTimeout(() => {
-      lastSurfaceRankRef.current = rank;
-      window.kiboAPI?.setOverlaySurface?.(needsFullscreenOverlay, isIdleLowMemSurface, desiredSurfaceMode);
-    }, shrinkDelayMs);
+      lastSurfaceRankRef.current = 0;
+      window.kiboAPI?.setOverlaySurface?.(false, true, 'tucked');
+    }, 3500);
     return () => clearTimeout(timer);
   }, [isSettingsOnlyWindow, needsFullscreenOverlay, isIdleLowMemSurface, desiredSurfaceMode]);
 
@@ -12147,11 +12196,12 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                             if (window.kiboAPI?.pickSkillMdFile) {
                               isNativeDialogOpenRef.current = true;
                               try {
-                                const picked = await window.kiboAPI.pickSkillMdFile();
-                                if (picked?.success && picked.content) {
+                                const picked: any = await window.kiboAPI.pickSkillMdFile();
+                                if (picked && !picked.canceled && picked.content) {
+                                  const rawName = String(picked.name || picked.fileName || 'custom-skill').replace(/\.md$/i, '');
                                   const newSkill: KiboSkillItem = {
                                     id: `skill_${Date.now()}`,
-                                    name: `${picked.name || 'custom-skill'} (SKILL.md)`,
+                                    name: rawName.includes('SKILL.md') ? rawName : `${rawName} (SKILL.md)`,
                                     description: picked.description || 'Imported custom SKILL.md instruction pack.',
                                     content: picked.content,
                                     enabled: true,

@@ -151,6 +151,23 @@ fn apply_overlay_geometry(win: &tauri::WebviewWindow, mode: &str) {
         let _ = win.set_position(tauri::PhysicalPosition::new(0, 0));
         let _ = win.set_size(tauri::PhysicalSize::new(sw as u32, target_h as u32));
     }
+
+    // Explicitly synchronize WebView2 controller Bounds with the new HWND rect so the inner
+    // viewport NEVER stays clipped at 160px when expanding from tucked -> notch/fullscreen.
+    #[cfg(windows)]
+    {
+        let _ = win.with_webview(move |wv| unsafe {
+            let ctrl = wv.controller();
+            let mut bounds = std::mem::zeroed();
+            if ctrl.Bounds(&mut bounds).is_ok() {
+                bounds.left = 0;
+                bounds.top = 0;
+                bounds.right = sw;
+                bounds.bottom = target_h;
+                let _ = ctrl.SetBounds(bounds);
+            }
+        });
+    }
 }
 
 fn auto_grant_webview_permissions(win: &tauri::WebviewWindow) {
@@ -335,11 +352,15 @@ fn set_overlay_surface(
         (true, true)
     };
     if let Some(win) = app.get_webview_window("main") {
-        if size_changed {
+        // Wake WebView2 memory BEFORE expanding so SetBounds never races LOW-memory suspend
+        if mem_changed && !low_memory {
+            set_webview_memory_low(&win, false);
+        }
+        if size_changed || mode != "tucked" {
             apply_overlay_geometry(&win, &mode);
         }
-        if mem_changed {
-            set_webview_memory_low(&win, low_memory);
+        if mem_changed && low_memory {
+            set_webview_memory_low(&win, true);
         }
     }
 }
@@ -839,17 +860,55 @@ async fn pick_skill_md_file() -> Value {
                     .and_then(|n| n.to_str())
                     .unwrap_or("SKILL.md")
                     .to_string();
+                let stem = p
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("custom-skill")
+                    .to_string();
+                // Extract YAML frontmatter name/description if present (standard SKILL.md format)
+                let mut skill_name = if stem.eq_ignore_ascii_case("skill") {
+                    p.parent()
+                        .and_then(|dir| dir.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("custom-skill")
+                        .to_string()
+                } else {
+                    stem
+                };
+                let mut skill_desc = String::new();
+                for line in content.lines().take(28) {
+                    let trimmed = line.trim();
+                    if let Some(rest) = trimmed.strip_prefix("name:") {
+                        let v = rest.trim().trim_matches('"').trim_matches('\'');
+                        if !v.is_empty() {
+                            skill_name = v.to_string();
+                        }
+                    } else if let Some(rest) = trimmed.strip_prefix("description:") {
+                        let v = rest.trim().trim_matches('"').trim_matches('\'');
+                        if !v.is_empty() {
+                            skill_desc = v.to_string();
+                        }
+                    } else if skill_desc.is_empty() && trimmed.starts_with("# ") {
+                        skill_desc = trimmed.trim_start_matches("# ").trim().to_string();
+                    }
+                }
+                if skill_desc.is_empty() {
+                    skill_desc = "Imported custom SKILL.md instruction pack.".to_string();
+                }
                 return json!({
+                    "success": true,
                     "canceled": false,
+                    "name": skill_name,
+                    "description": skill_desc,
                     "fileName": file_name,
                     "content": content,
                 });
             }
         }
-        json!({ "canceled": true })
+        json!({ "success": false, "canceled": true })
     })
     .await
-    .unwrap_or_else(|_| json!({ "canceled": true }))
+    .unwrap_or_else(|_| json!({ "success": false, "canceled": true }))
 }
 
 #[tauri::command]

@@ -138,19 +138,20 @@ export const APP_INTEGRATIONS: Record<DetectedAppConfig['id'], DetectedAppConfig
   },
 };
 
+// Prioritize full Gemini Flash models for code generation & design taste; only fall back to flash-lite if rate-limited
 const HTML_BUILDER_MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
-  'gemini-3-flash',
+  'gemini-3.5-flash',
+  'gemini-flash-latest',
+  'gemini-3.6-flash',
   'gemini-3.8-flash',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-  'gemma-4-31b',
+  'gemini-3.7-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-flash-lite-latest',
 ];
 
 /**
- * Dedicated High-Token Vision + HTML Generator (8192 output tokens, no tool-call restrictions)
- * Injects active user SKILL.md rules so generated/updated websites follow the user's custom skills!
+ * Dedicated High-Token Vision + HTML Generator (16384 output tokens, no tool-call restrictions)
+ * Injects active user SKILL.md rules so generated/updated websites follow ALL stacked custom skills!
  */
 async function generateCustomHtmlWithGemini(
   promptText: string,
@@ -161,11 +162,19 @@ async function generateCustomHtmlWithGemini(
 
   const skillsContext = getActiveSkillsPromptBlock();
   const multiSkillGuidance = `
-=== MASTER FRONTEND DESIGN DIRECTIVE ===
-You are an award-winning Principal Design Engineer. When building this website:
-1. Synthesize and unify all enabled skills into a harmonious, world-class interface.
-2. Maintain meticulous typography hierarchy, spacious editorial padding, subtle tactile surfaces, and purposeful micro-interactions.
-3. Strictly NO generic AI purple-blue gradients or lazy templates. Produce authentic, high-fidelity single-file HTML/CSS/JS.
+=== MASTER FRONTEND DESIGN & INTERACTIVITY DIRECTIVE ===
+You are an award-winning Principal Creative Technologist and Design Engineer. Follow these NON-NEGOTIABLE rules:
+1. 100% REAL WORKING INTERACTIVITY (ZERO DEAD BUTTONS):
+   - EVERY SINGLE <button>, nav link, filter tab, toggle, modal, form, and control MUST have real working JavaScript (addEventListener) inside a classic inline <script> placed right before </body>.
+   - NEVER output <script type="module"> with bare or CDN ES imports (this HTML opens locally via file:// where ES module imports fail with CORS errors and make buttons dead). Always use classic <script> tags and global CDN libraries if needed.
+   - NEVER leave empty onclick handlers, dead href="#" buttons, or non-functional UI mockups.
+2. ANTI-AI-SLOP VISUAL CRAFT:
+   - Strictly BANNED: generic purple-indigo glow gradients on black/navy, default Inter/Roboto typography, cookie-cutter 3-card emoji grids, fake Lorem Ipsum, and cluttered cards-inside-cards.
+   - Choose a bespoke, domain-authentic art direction (warm architectural editorial, crisp Swiss monochrome, obsidian studio minimalism, tactile arcade HUD, etc.) with real Google Fonts display + body pairing, deliberate spacing, crisp 1px hairlines, and tactile hover/active transitions.
+3. COMPLETE UNABRIDGED CODE:
+   - Never truncate or leave "// TODO" placeholders. Deliver a complete, immediately runnable <!DOCTYPE html>...</html> document with closing </script></body></html>.
+4. MULTI-SKILL SYNTHESIS:
+   - Synthesize ALL enabled SKILL.md instruction packs listed below harmoniously.
 === END OF MASTER DIRECTIVE ===
 `;
   const fullPrompt = skillsContext
@@ -194,8 +203,8 @@ You are an award-winning Principal Design Engineer. When building this website:
           body: JSON.stringify({
             contents: [{ role: 'user', parts }],
             generationConfig: {
-              temperature: 0.35,
-              maxOutputTokens: 8192,
+              temperature: 0.55,
+              maxOutputTokens: 16384,
             },
           }),
         }
@@ -944,21 +953,39 @@ CRITICAL INSTRUCTIONS:
 - Semantic DOM Section Skeleton: ${designMcpSpec.sections.join(' -> ')}\n`
           : '';
 
+        const isInteractiveGameOrApp =
+          /\b(?:game|playable|wasd|arrow\s*keys|three\.?js|using\s+3\b|3d\s+game|canvas|arcade|shooter|platformer|racing|snake|tetris|chess|puzzle|rpg|simulator|calculator|whiteboard|synth|music\s+maker|interactive\s+app)\b/i.test(
+            task.prompt
+          );
+        const wantsThreeJs = /\b(?:three\.?js|3d|using\s+3\b|webgl)\b/i.test(task.prompt);
+
         const visionClonePrompt =
           screenshot || designMcpSpec
             ? `You are an elite frontend engineer with Design MCP codebase access and visual perception.
 User instruction: "${task.prompt}"
 ${designMcpContext}
-CRITICAL INSTRUCTIONS :  REPLICATE THE EXACT TARGET DESIGN:
+CRITICAL INSTRUCTIONS - REPLICATE THE EXACT TARGET DESIGN:
 1. Use the exact extracted CSS custom properties, hex color palette (whether light mode, cream, dark mode, or colorful), and Google Fonts listed in the Design MCP metadata AND shown in the screenshot.
 2. Replicate the exact navigation bar links, hero heading copy/hierarchy, button shapes, border radii, and section structure.
-3. Apply any custom tweaks or ideas the user requested in "${task.prompt}".
-4. Output a complete, self-contained single-file HTML5 document using <script src="https://cdn.tailwindcss.com"></script> and the exact Google Fonts.
+3. Wire EVERY button, nav link, tab, and modal with real working JavaScript (classic inline <script>, zero ES module CORS failures on file://).
+4. Apply any custom tweaks or ideas the user requested in "${task.prompt}".
+5. Output a complete, self-contained single-file HTML5 document using <script src="https://cdn.tailwindcss.com"></script> and the exact Google Fonts.
+6. Return ONLY raw <!DOCTYPE html>...</html> code with no markdown backticks.`
+            : isInteractiveGameOrApp
+            ? `You are an elite indie creative technologist and game engineer. Build a 100% REAL, IMMEDIATELY PLAYABLE, VISUALLY STUNNING single-file HTML5 interactive game/app for: "${task.prompt}".
+CRITICAL PLAYABILITY & VISUAL RULES:
+1. FULL-VIEWPORT PLAYABLE EXPERIENCE: Do NOT wrap this in a fake marketing landing page or dead UI mockup. Make the live interactive game canvas fill 100vw x 100vh with a sleek, minimal floating HUD and crisp title/start/pause/gameover overlays.
+2. ${wantsThreeJs ? '3D ENGINE (FILE:// SAFE): Load classic non-module <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script> (NEVER <script type="module">) and build a rich lit 3D scene with smooth camera follow, shadows/lighting, procedural materials, and real 3D movement + mouse aim/shooting/interaction. Include a clean fallback check so it never crashes.' : 'CANVAS GAME ENGINE: Build a silky 60fps high-DPI HTML5 <canvas> game with rich procedural visuals, lighting/glow particles, smooth physics, and camera shake.'}
+3. REAL CONTROLS & STATE MACHINE:
+   - Wire real window keydown/keyup listeners for WASD + Arrow keys + Space + Escape/P (pause) AND real mousemove/mousedown/click handlers (preventDefault on Space/Arrows so the page never scrolls).
+   - Wire EVERY SINGLE button (Start Game, Difficulty/Mode selector, Sound toggle, Resume, Play Again) with real addEventListener('click', ...) that immediately transitions states and focuses gameplay.
+   - Include a real requestAnimationFrame(dt) loop, scoring + localStorage high score, health/combo/wave progression, particle effects, and procedural Web Audio API sound effects (initialized cleanly on the first button click).
+4. ART DIRECTION: Give it a cohesive, tactile, boutique studio aesthetic (crisp monospace HUD, bespoke color palette, subtle scanline/vignette or atmospheric lighting - zero generic AI purple-blue slop).
 5. Return ONLY raw <!DOCTYPE html>...</html> code with no markdown backticks.`
-            : `You are an elite frontend engineer. Build a unique, custom single-file HTML5 + Tailwind CSS website for: "${task.prompt}".
-1. Choose a bespoke color palette, Google Fonts pairing, and layout architecture tailored specifically to "${task.prompt}".
-2. Build a complete multi-section page: custom navbar, distinctive hero section with interactive UI mockup, feature bento/grid, and footer.
-3. Include <script src="https://cdn.tailwindcss.com"></script>.
+            : `You are an award-winning Principal Design Engineer at a top creative studio. Build a distinctive, deeply interactive single-file HTML5 + CSS + JS website for: "${task.prompt}".
+1. BESPOKE ART DIRECTION (ANTI-SLOP): Pick an authentic, memorable visual identity tailored to "${task.prompt}" (unexpected color palette, refined Google Fonts display + body pairing, asymmetric editorial layout, crisp 1px borders, generous whitespace). Strictly NO generic purple-indigo neon gradients, NO cookie-cutter 3-column emoji icon grids, and NO Lorem Ipsum.
+2. 100% WORKING INTERACTIVITY: Every single button, navigation link, filter pill, search bar, card detail modal/drawer, theme/view toggle, and form MUST work with real inline JavaScript (classic <script> before </body>, zero dead href="#" buttons).
+3. Include <script src="https://cdn.tailwindcss.com"></script> and Google Fonts.
 4. Return ONLY raw <!DOCTYPE html>...</html> code with no markdown backticks.`;
 
         const htmlCode = await generateCustomHtmlWithGemini(

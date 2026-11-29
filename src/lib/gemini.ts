@@ -126,14 +126,22 @@ export function getActiveSkillsPromptBlock(): string {
     if (!Array.isArray(skills)) return '';
     const active = skills.filter((s: any) => s && s.enabled && s.content);
     if (active.length === 0) return '';
-    const blocks = active.map(
-      (s: any) => `### ACTIVE SKILL: ${s.name} (${s.fileName || 'SKILL.md'})\n${String(s.content).slice(0, 3500)}`
-    );
+
+    // Allow rich SKILL.md files (up to 6,000 chars each, 20,000 chars total across all enabled skills)
+    let remainingBudget = 20000;
+    const blocks: string[] = [];
+    for (const s of active) {
+      if (remainingBudget < 400) break;
+      const perSkillCap = Math.min(6000, remainingBudget);
+      const body = String(s.content).trim().slice(0, perSkillCap);
+      remainingBudget -= body.length;
+      blocks.push(`### ACTIVE SKILL: ${s.name} (${s.fileName || 'SKILL.md'})\n${body}`);
+    }
 
     const multiSkillDirective = active.length > 1
       ? `\n\n=== MULTI-SKILL HARMONIZATION DIRECTIVE ===\n` +
         `You have ${active.length} active skills enabled (${active.map((s: any) => s.name).join(', ')}).\n` +
-        `CRITICAL RULE: NEVER use only one skill and ignore the others. When fulfilling creative, coding, or UI tasks, you MUST SYNTHESIZE all active skills together: blend their typography scales, layout structures, contrast discipline, spacing rules, and anti-generic principles into a cohesive, benchmark-quality result.\n` +
+        `CRITICAL RULE: NEVER follow only one skill and ignore the others. When fulfilling design, coding, game, or UI tasks, SYNTHESIZE ALL active skills together in order - combine their visual taste, typography, motion, layout rules, and full interactivity requirements into one cohesive, production-grade result.\n` +
         `=== END OF MULTI-SKILL DIRECTIVE ===\n`
       : '';
 
@@ -583,8 +591,9 @@ TOOL ROUTING PRECISION (POSITIVE & NEGATIVE EXAMPLES):
 - "convert <file> to <format>" -> convert_file.
 - "start a timer / stopwatch" -> start_focus_timer.
 - "click / type on screen" -> computer_action.
-- "where is <icon/button> on my screen" -> find_and_point.
-- "build/design a new website/landing page" -> build_website (NEVER for Notion databases or lists).
+- "where is <icon/button>" / "where does it say <text>" / "point to <item> on my screen" -> find_and_point (NEVER call search_web for screen-location questions, and NEVER merge unrelated topics from earlier conversation turns like Epic Games Store into a new screen-pointer query!).
+- "open <launcher/app> and install <game/program> in D drive" -> call open_application for the launcher AND explicitly tell the user in your reply that you opened the app, while multi-step in-app installs/drive pickers must be completed inside the launcher (never claim you finished installing!).
+- "build/design/make a new website, landing page, or playable web game" -> build_website (NEVER for Notion databases or lists).
 - "open <app or local file>" -> open_application.
 
 Keep replies crisp, natural, and direct (1-3 short sentences unless summarizing or explaining something requested).`;
