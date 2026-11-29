@@ -1416,6 +1416,49 @@ pub fn set_dark_mode_enabled(dark: bool) -> Result<(), String> {
     }
 }
 
+/// Registers Kibo's own executable with Windows' documented Power Saving (iGPU) preference
+/// if the user has not already configured a custom Graphics setting. On dual-GPU Optimus laptops
+/// this keeps Kibo on the same integrated GPU as DWM, eliminating cross-GPU PCIe Copy overhead.
+pub fn ensure_power_saving_gpu_preference() {
+    unsafe {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let exe_str = exe.to_string_lossy().to_string();
+        let subkey = to_wide(r"Software\Microsoft\DirectX\UserGpuPreferences");
+        let val_name = to_wide(&exe_str);
+        let mut hkey = Default::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ | KEY_WRITE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let mut size: u32 = 0;
+            let already_set = RegQueryValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                None,
+                None,
+                None,
+                Some(&mut size),
+            )
+            .is_ok()
+                && size > 0;
+            if !already_set {
+                let pref = to_wide("GpuPreference=1;");
+                let bytes: &[u8] =
+                    std::slice::from_raw_parts(pref.as_ptr() as *const u8, pref.len() * 2);
+                let _ = RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), 0, REG_SZ, Some(bytes));
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
 pub fn get_startup_enabled() -> bool {
     unsafe {
         let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");

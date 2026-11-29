@@ -3143,7 +3143,7 @@
   border-radius: 999px;
   background: #D6C7B2;
   transform-origin: 50% 50%;
-  animation: companion-wave-pulse 0.65s infinite ease-in-out alternate;
+  animation: none;
 }
 
 .kibo-notch-api-alert, .kibo-notch-api-alert {

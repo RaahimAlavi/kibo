@@ -23,6 +23,7 @@ import { AgentsNotchView } from '../components/AgentsNotchView';
 import { KiboOnboardingExperience } from '../components/KiboOnboardingExperience';
 import { AutoGrowTranscript } from '../components/AutoGrowTranscript';
 import { KiboLogoIcon } from '../components/KiboLogoIcon';
+import { MiniMediaEqBars } from '../components/MiniMediaEqBars';
 import {
   KiboGameStatsHud,
   GameHudConfig,
@@ -4152,8 +4153,13 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     return () => clearTimeout(timer);
   }, []);
 
-  // Poll Real PC Now Playing Media Session every 2s (with drift smoothing so timeline never jumps back/forth)
+  // Poll Real PC Now Playing Media Session every 2s (skipping redundant React state updates so idle CPU stays 0%)
   const lastMediaTrackKeyRef = useRef<string>('');
+  const mediaControlsVisibleRef = useRef<boolean>(false);
+  useEffect(() => {
+    mediaControlsVisibleRef.current = showMediaNotch || (isExpanded && activeTab === 'Media');
+  }, [showMediaNotch, isExpanded, activeTab]);
+
   useEffect(() => {
     if (!window.kiboAPI?.getNowPlaying) return;
     const checkMedia = async () => {
@@ -4163,36 +4169,70 @@ export const KiboApp: React.FC<KiboAppProps> = ({
           const trackKey = `${info.title || ''}|${info.artist || ''}|${info.durationSec || 0}`;
           const trackChanged = trackKey !== lastMediaTrackKeyRef.current;
           lastMediaTrackKeyRef.current = trackKey;
-          setOsMedia({
-            hasSession: Boolean(info.hasSession ?? info.playing),
-            playing: Boolean(info.playing),
-            title: info.title || '',
-            artist: info.artist || '',
-            source: info.source,
-            sourceAppId: info.sourceAppId || '',
-            thumbnail: info.thumbnail || '',
-            durationSec: info.durationSec || 210,
+          const nextHasSession = Boolean(info.hasSession ?? info.playing);
+          const nextPlaying = Boolean(info.playing);
+          const nextTitle = info.title || '';
+          const nextArtist = info.artist || '';
+          const nextSource = info.source;
+          const nextSourceAppId = info.sourceAppId || '';
+          const nextThumb = info.thumbnail || '';
+          const nextDur = info.durationSec || 210;
+
+          setOsMedia((prev) => {
+            if (
+              prev.hasSession === nextHasSession &&
+              prev.playing === nextPlaying &&
+              prev.title === nextTitle &&
+              prev.artist === nextArtist &&
+              prev.source === nextSource &&
+              prev.sourceAppId === nextSourceAppId &&
+              prev.thumbnail === nextThumb &&
+              prev.durationSec === nextDur
+            ) {
+              return prev;
+            }
+            return {
+              hasSession: nextHasSession,
+              playing: nextPlaying,
+              title: nextTitle,
+              artist: nextArtist,
+              source: nextSource,
+              sourceAppId: nextSourceAppId,
+              thumbnail: nextThumb,
+              durationSec: nextDur,
+            };
           });
-          if (Boolean(info.hasSession ?? info.playing) && !isDraggingVolumeRef.current && window.kiboAPI?.getMediaAppVolume) {
-            const hint = info.sourceAppId || info.source || '';
+
+          if (
+            nextHasSession &&
+            (trackChanged || mediaControlsVisibleRef.current) &&
+            !isDraggingVolumeRef.current &&
+            window.kiboAPI?.getMediaAppVolume
+          ) {
+            const hint = nextSourceAppId || nextSource || '';
             window.kiboAPI
               .getMediaAppVolume(hint)
               .then((appVol) => {
                 if (!appVol || isDraggingVolumeRef.current) return;
-                if (typeof appVol.volume === 'number') {
+                if (typeof appVol.volume === 'number' && appVol.volume !== mediaAppVolumeRef.current) {
                   setMediaAppVolume(appVol.volume);
                   mediaAppVolumeRef.current = appVol.volume;
                 }
                 if (typeof appVol.muted === 'boolean') {
-                  setMediaAppMuted(appVol.muted);
+                  setMediaAppMuted((prev) => (prev === appVol.muted ? prev : appVol.muted));
                 }
                 if (appVol.appName) {
-                  setMediaAppLabel(appVol.appName);
+                  setMediaAppLabel((prev) => (prev === appVol.appName ? prev : appVol.appName));
                 }
               })
               .catch(() => {});
           }
-          if (typeof info.positionSec === 'number' && info.positionSec >= 0 && !isDraggingMediaScrubRef.current) {
+          if (
+            (trackChanged || mediaControlsVisibleRef.current) &&
+            typeof info.positionSec === 'number' &&
+            info.positionSec >= 0 &&
+            !isDraggingMediaScrubRef.current
+          ) {
             setMediaProgress((prev) => {
               if (trackChanged || !info.playing) return info.positionSec;
               // Ignore <= 2s SMTC polling jitter while playing smoothly; snap immediately on real seeks (>2s)
@@ -4204,21 +4244,22 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       } catch (_) {}
     };
     const startTimer = isSettingsOnlyWindow ? null : setTimeout(checkMedia, 2350);
-    const interval = isSettingsOnlyWindow ? null : setInterval(checkMedia, 2000);
+    const interval = isSettingsOnlyWindow ? null : setInterval(checkMedia, 2500);
     return () => {
       if (startTimer) clearTimeout(startTimer);
       if (interval) clearInterval(interval);
     };
   }, [isSettingsOnlyWindow]);
 
-  // Smooth 1-second progress advancement while playing
+  // Smooth 1-second progress advancement ONLY when a timeline scrubber is actually visible on screen
   useEffect(() => {
-    if (!isPlayingMedia || isDraggingMediaScrub) return;
+    const timelineVisible = showMediaNotch || (isExpanded && activeTab === 'Media');
+    if (!timelineVisible || !isPlayingMedia || isDraggingMediaScrub) return;
     const timer = setInterval(() => {
       setMediaProgress((prev) => Math.min(totalMediaDuration, prev + 1));
     }, 1000);
     return () => clearInterval(timer);
-  }, [isPlayingMedia, isDraggingMediaScrub, totalMediaDuration]);
+  }, [showMediaNotch, isExpanded, activeTab, isPlayingMedia, isDraggingMediaScrub, totalMediaDuration]);
 
   // Cleanup Lo-Fi audio stream cleanly on unmount (created lazily ONLY if user starts Lo-Fi radio,
   // avoiding a permanent 0.3 Mbps background audio stream & Audio Service process at startup).
@@ -9607,21 +9648,14 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                 }
               />
               <div style={{ flex: 1 }} />
-              <div className="mini-media-eq-bars">
-                {[0.28, 0.35, 0.62, 0.72, 0.85, 1.0].map((h, i) => (
-                  <span
-                    key={i}
-                    className={`mini-eq-bar ${!isPlayingMedia ? 'is-paused' : ''}`}
-                    style={{
-                      height: isPlayingMedia ? `${Math.round(h * 14)}px` : '4px',
-                      background: mediaArtPalette.accent,
-                      boxShadow: isPlayingMedia ? `0 0 6px rgba(${mediaArtPalette.rgb}, 0.55)` : 'none',
-                      animationDuration: `${0.42 + (i % 3) * 0.14}s`,
-                      animationDelay: `${i * 0.07}s`,
-                    }}
-                  />
-                ))}
-              </div>
+              <MiniMediaEqBars
+                playing={isPlayingMedia}
+                accent={mediaArtPalette.accent}
+                barCount={6}
+                maxHeight={14}
+                idleHeight={4}
+                intervalMs={460}
+              />
             </div>
           )}
 
@@ -9727,21 +9761,14 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                     {now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })}
                   </span>
                 </div>
-                <div className="mini-media-eq-bars" style={{ gap: 2 }}>
-                  {[0.35, 0.85, 0.55, 0.95, 0.45].map((h, i) => (
-                    <span
-                      key={i}
-                      className={`mini-eq-bar ${!isPlayingMedia ? 'is-paused' : ''}`}
-                      style={{
-                        width: 2,
-                        height: isPlayingMedia ? `${Math.round(h * 11)}px` : '3px',
-                        background: 'rgba(255, 255, 255, 0.78)',
-                        animationDuration: `${0.46 + (i % 3) * 0.14}s`,
-                        animationDelay: `${i * 0.08}s`,
-                      }}
-                    />
-                  ))}
-                </div>
+                <MiniMediaEqBars
+                  playing={isPlayingMedia}
+                  accent="rgba(255, 255, 255, 0.78)"
+                  barCount={5}
+                  maxHeight={11}
+                  idleHeight={3}
+                  intervalMs={360}
+                />
               </div>
 
               {/* Clean Track Row (zero redundant arrow buttons) */}
@@ -11947,18 +11974,14 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                           ? 'KIBO SYNTH STREAM'
                           : 'MEDIA PLAYER'}
                       </span>
-                      <div className="mini-media-eq-bars">
-                        {[0.35, 0.7, 1.0, 0.65, 0.85, 0.5].map((h, i) => (
-                          <span
-                            key={i}
-                            className={`mini-eq-bar ${!(isPlayingMedia || isPlayingLofi) ? 'is-paused' : ''}`}
-                            style={{
-                              height: isPlayingMedia || isPlayingLofi ? `${Math.round(h * 12)}px` : '4px',
-                              background: mediaArtPalette.accent,
-                            }}
-                          />
-                        ))}
-                      </div>
+                      <MiniMediaEqBars
+                        playing={isPlayingMedia || isPlayingLofi}
+                        accent={mediaArtPalette.accent}
+                        barCount={6}
+                        maxHeight={12}
+                        idleHeight={4}
+                        intervalMs={340}
+                      />
                     </div>
 
                     {/* Middle Row: Album Art + Track Metadata + Transport Controls */}

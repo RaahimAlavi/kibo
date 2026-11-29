@@ -1314,6 +1314,9 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
 
+            // Prefer integrated/power-saving GPU on dual-GPU laptops so Kibo shares DWM's GPU (no cross-GPU Copy)
+            win32::ensure_power_saving_gpu_preference();
+
             // Read saved settings up front so already-onboarded users boot directly into the compact
             // top-notch window (instead of allocating a full-screen 1080p/1440p/4K GPU surface).
             let saved_settings = services::read_settings();
