@@ -53,6 +53,32 @@
   -webkit-font-smoothing: antialiased;
 }
 
+.kibo-selectable-text,
+.kibo-selectable-text *,
+.kibo-companion-root input,
+.kibo-companion-root textarea,
+.kibo-companion-root pre,
+.kibo-companion-root code {
+  user-select: text !important;
+  -webkit-user-select: text !important;
+}
+
+.kibo-selectable-text::selection,
+.kibo-selectable-text *::selection {
+  background: rgba(56, 189, 248, 0.35);
+  color: #ffffff;
+}
+
+.kibo-chat-msg-row .kibo-chat-copy-btn {
+  opacity: 0;
+  transition: opacity 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.kibo-chat-msg-row:hover .kibo-chat-copy-btn,
+.kibo-chat-msg-row .kibo-chat-copy-btn.is-copied {
+  opacity: 1;
+}
+
 /* ==========================================================================
    SLOWER, STANDOUT RADIAL CIRCLE-EXPAND WALLPAPER TRANSITION
    Uses full window.screen.width × window.screen.height so Y-position NEVER shifts!

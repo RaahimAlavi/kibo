@@ -2626,6 +2626,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     return () => window.removeEventListener('kibo-user-memory-updated', onMemoryUpdated);
   }, []);
 
+  const [copiedChatMsgId, setCopiedChatMsgId] = useState<string | null>(null);
   const [chatMessages, setChatMessages] = useState<ChatMessageItem[]>(() => {
     try {
       const saved = localStorage.getItem('kibo_chat_history');
@@ -10604,17 +10605,21 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                     >
                       {chatMessages.slice(-25).map((msg) => {
                         const isUser = msg.role === 'user';
+                        const isCopied = copiedChatMsgId === msg.id;
                         return (
                           <div
                             key={msg.id}
+                            className="kibo-chat-msg-row"
                             style={{
                               display: 'flex',
-                              flexDirection: 'column',
-                              alignItems: isUser ? 'flex-end' : 'flex-start',
+                              flexDirection: isUser ? 'row-reverse' : 'row',
+                              alignItems: 'flex-end',
+                              gap: '6px',
                               width: '100%',
                             }}
                           >
                             <div
+                              className="kibo-selectable-text"
                               style={
                                 isUser
                                   ? {
@@ -10628,6 +10633,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                                       fontWeight: 600,
                                       lineHeight: 1.42,
                                       wordBreak: 'break-word',
+                                      cursor: 'text',
                                     }
                                   : {
                                       maxWidth: '82%',
@@ -10640,10 +10646,11 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                                       fontWeight: 500,
                                       lineHeight: 1.46,
                                       wordBreak: 'break-word',
+                                      cursor: 'text',
                                     }
                               }
                             >
-                              <div>{msg.text}</div>
+                              <div className="kibo-selectable-text">{msg.text}</div>
                               {msg.actionFilePath && (
                                 <div style={{ marginTop: '8px', display: 'flex', gap: '8px' }}>
                                   <button
@@ -10668,6 +10675,48 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                                 </div>
                               )}
                             </div>
+                            <button
+                              type="button"
+                              title={isCopied ? 'Copied!' : 'Copy message'}
+                              className={`kibo-chat-copy-btn ${isCopied ? 'is-copied' : ''}`}
+                              onClick={() => {
+                                const val = String(msg.text || '');
+                                if (!val) return;
+                                try {
+                                  window.kiboAPI?.writeClipboardText?.(val);
+                                } catch (_) {}
+                                try {
+                                  navigator.clipboard?.writeText?.(val).catch(() => {});
+                                } catch (_) {}
+                                setCopiedChatMsgId(msg.id);
+                                soundFX.playTaskSuccess();
+                                setTimeout(() => {
+                                  setCopiedChatMsgId((cur) => (cur === msg.id ? null : cur));
+                                }, 1400);
+                              }}
+                              style={{
+                                height: '24px',
+                                padding: isCopied ? '0 7px' : '0 6px',
+                                borderRadius: '7px',
+                                border: isCopied
+                                  ? '1px solid rgba(74, 222, 128, 0.4)'
+                                  : '1px solid rgba(255, 255, 255, 0.1)',
+                                background: isCopied
+                                  ? 'rgba(74, 222, 128, 0.14)'
+                                  : 'rgba(255, 255, 255, 0.05)',
+                                color: isCopied ? '#86EFAC' : 'rgba(255, 255, 255, 0.65)',
+                                fontSize: '10.5px',
+                                fontWeight: 600,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                                cursor: 'pointer',
+                                flexShrink: 0,
+                              }}
+                            >
+                              <SvgIcon name="copy" size={11} color={isCopied ? '#86EFAC' : 'rgba(255,255,255,0.65)'} />
+                              {isCopied && <span>Copied</span>}
+                            </button>
                           </div>
                         );
                       })}
