@@ -1435,18 +1435,34 @@ const DEFAULT_KIBO_SKILLS: KiboSkillItem[] = [
   {
     id: 'skill_frontend_taste',
     name: 'design-taste-frontend (SKILL.md)',
-    description: 'Anti-slop studio frontend system: bespoke art direction, editorial typography, zero generic AI purple gradients, and 100% real working interactivity on every button and control.',
-    content: `# Frontend Design Taste & Real Interactivity Skill (v2)
-## 1. Visual Craft (Anti-AI-Slop)
-- NEVER default to generic purple-indigo neon glows on black/navy, Inter/Roboto system defaults, cookie-cutter 3-column emoji icon grids, or placeholder Lorem Ipsum.
-- Pick a deliberate, domain-authentic art direction BEFORE writing HTML: e.g. warm architectural ivory/charcoal editorial, Swiss brutalist grid, monochrome matte studio, or tactile arcade HUD.
-- Pair a distinctive Google Fonts display face (Instrument Serif, Syne, Space Grotesk, Bricolage Grotesque, Plus Jakarta Sans, or JetBrains Mono) with a clean body face and tight display tracking.
-- Enforce spacious whitespace, crisp 1px hairlines, subtle elevation, and restrained 1-accent color discipline.
+    description: 'Studio-grade anti-slop web design system: Brief Inference, 3 Dials (Variance/Motion/Density), bespoke typography & palettes, zero AI purple slop, and 100% wired JS interactivity.',
+    content: `# tasteskill: Anti-Slop Studio Frontend Skill (v3)
+## 0. Brief Inference & Design Read
+- Read the user's brief first (page kind, audience, vibe, constraints). NEVER jump to a default LLM template.
+- Commit to 3 Dials internally: DESIGN_VARIANCE (default 8/10 asymmetric editorial), MOTION_INTENSITY (6/10 crisp transitions & hover physics), VISUAL_DENSITY (4/10 spacious gallery rhythm).
 
-## 2. 100% Working Interactivity (Zero Dead UI)
-- EVERY SINGLE <button>, nav link, filter tab, toggle, modal, form, and interactive control MUST be wired with real addEventListener JavaScript inside a classic non-module <script> right before </body>.
-- NEVER use <script type="module"> with external/bare ES imports (local file:// preview blocks ES module CORS).
-- For interactive games or apps: build a full-viewport 100vw x 100vh live playable Canvas / Three.js experience with real requestAnimationFrame loop, WASD/Arrow/Space + Mouse controls, working Start/Pause/Restart buttons, score HUD, particle feedback, and synthesized Web Audio SFX.`,
+## 1. Anti-Default Discipline (Strictly Banned)
+- BANNED: purple/indigo neon glows on black/navy, centered generic hero over dark mesh, Inter/Roboto system defaults, 3 equal cookie-cutter emoji feature cards, glassmorphism everywhere, cards-inside-cards, and Lorem Ipsum.
+- Choose a domain-authentic palette (e.g. warm architectural stone #F5F2EB + charcoal ink #141413 + vermilion accent, Swiss monochrome editorial, obsidian studio matte with 1px hairlines, or cinema high-contrast).
+- Pair a real Google Fonts display face (Instrument Serif, Syne, Bricolage Grotesque, Space Grotesk, Fraunces, or JetBrains Mono) with a crisp readable body face and tight display letter-spacing (-0.03em).
+
+## 2. 100% Real Working Interactivity
+- EVERY SINGLE <button>, nav link, filter tab, search input, card drawer/modal, toggle, and form MUST work with real addEventListener JavaScript in a classic inline <script> before </body>.
+- NEVER use <script type="module"> with bare/CDN ES imports (local file:// blocks CORS and makes buttons unclickable).
+- Include smooth micro-interactions, keyboard shortcuts (Escape closes modals), and live state updates.`,
+    enabled: true,
+    builtIn: true,
+  },
+  {
+    id: 'skill_interactive_game',
+    name: 'interactive-game-engine (SKILL.md)',
+    description: 'Builds truly playable full-viewport 60fps HTML5 Canvas and Three.js (r128) web games with real WASD/mouse controls, clickable HUD buttons, particles, and Web Audio SFX.',
+    content: `# Playable Web & 3D Game Engine Skill
+- Whenever the user asks for an interactive game, 3D/Three.js game, or playable web app, build a FULL-VIEWPORT (100vw x 100vh) live playable experience - NEVER wrap it in a fake SaaS landing page.
+- Use classic non-module <script> tags ONLY (for 3D/Three.js use https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js) so it runs 100% locally via file:// with zero CORS errors.
+- Wire real window keydown/keyup (WASD + Arrows + Space + Esc/P pause) with e.preventDefault() and real mousemove/mousedown/click aiming/shooting.
+- Wire EVERY overlay button (Start Game, Difficulty/Mode, Sound On/Off, Resume, Restart) with real addEventListener('click', ...) state transitions (menu -> playing -> paused -> gameover).
+- Implement delta-time requestAnimationFrame loop, smooth physics/collisions, particle bursts, screen shake, score + localStorage high score, and synthesized Web Audio API sound effects.`,
     enabled: true,
     builtIn: true,
   },
@@ -1967,11 +1983,17 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         localStorage.setItem('kibo_volume_hud_enabled', stored.kibo_volume_hud_enabled ? 'true' : 'false');
       }
       if (Array.isArray(stored.kibo_skills_list) && stored.kibo_skills_list.length > 0) {
-        const upgraded = stored.kibo_skills_list.map((s: KiboSkillItem) =>
-          s && s.id === 'skill_frontend_taste' && String(s.content || '').startsWith('# Frontend Design Taste Skill\n')
+        let upgraded = stored.kibo_skills_list.map((s: KiboSkillItem) =>
+          s &&
+          s.id === 'skill_frontend_taste' &&
+          (String(s.content || '').startsWith('# Frontend Design Taste Skill\n') ||
+            String(s.content || '').startsWith('# Frontend Design Taste & Real Interactivity Skill (v2)'))
             ? { ...s, description: DEFAULT_KIBO_SKILLS[0].description, content: DEFAULT_KIBO_SKILLS[0].content }
             : s
         );
+        if (!upgraded.some((s: KiboSkillItem) => s && s.id === 'skill_interactive_game')) {
+          upgraded = [upgraded[0], DEFAULT_KIBO_SKILLS[1], ...upgraded.slice(1)];
+        }
         setSkillsList(upgraded);
         localStorage.setItem('kibo_skills_list', JSON.stringify(upgraded));
       }
@@ -3087,12 +3109,18 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          // Auto-upgrade legacy 3-line built-in design skill while preserving any user edits or imported skills
-          const migrated = parsed.map((s: KiboSkillItem) =>
-            s && s.id === 'skill_frontend_taste' && String(s.content || '').startsWith('# Frontend Design Taste Skill\n')
+          // Auto-upgrade legacy built-in design skill & add interactive game skill while preserving all user edits/imports
+          let migrated = parsed.map((s: KiboSkillItem) =>
+            s &&
+            s.id === 'skill_frontend_taste' &&
+            (String(s.content || '').startsWith('# Frontend Design Taste Skill\n') ||
+              String(s.content || '').startsWith('# Frontend Design Taste & Real Interactivity Skill (v2)'))
               ? { ...s, description: DEFAULT_KIBO_SKILLS[0].description, content: DEFAULT_KIBO_SKILLS[0].content }
               : s
           );
+          if (!migrated.some((s: KiboSkillItem) => s && s.id === 'skill_interactive_game')) {
+            migrated = [migrated[0], DEFAULT_KIBO_SKILLS[1], ...migrated.slice(1)];
+          }
           localStorage.setItem('kibo_skills_list', JSON.stringify(migrated));
           return migrated;
         }
@@ -12197,17 +12225,29 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                               isNativeDialogOpenRef.current = true;
                               try {
                                 const picked: any = await window.kiboAPI.pickSkillMdFile();
-                                if (picked && !picked.canceled && picked.content) {
-                                  const rawName = String(picked.name || picked.fileName || 'custom-skill').replace(/\.md$/i, '');
-                                  const newSkill: KiboSkillItem = {
-                                    id: `skill_${Date.now()}`,
-                                    name: rawName.includes('SKILL.md') ? rawName : `${rawName} (SKILL.md)`,
-                                    description: picked.description || 'Imported custom SKILL.md instruction pack.',
-                                    content: picked.content,
-                                    enabled: true,
-                                  };
-                                  updateSkillsList((prev) => [newSkill, ...prev]);
-                                  soundFX.playTaskSuccess();
+                                const incomingFiles = Array.isArray(picked?.files) && picked.files.length > 0
+                                  ? picked.files
+                                  : picked && !picked.canceled && picked.content
+                                  ? [picked]
+                                  : [];
+                                if (incomingFiles.length > 0) {
+                                  const now = Date.now();
+                                  const importedSkills: KiboSkillItem[] = incomingFiles
+                                    .filter((f: any) => f && f.content)
+                                    .map((f: any, idx: number) => {
+                                      const rawName = String(f.name || f.fileName || 'custom-skill').replace(/\.md$/i, '');
+                                      return {
+                                        id: `skill_${now}_${idx}`,
+                                        name: rawName.includes('SKILL.md') ? rawName : `${rawName} (SKILL.md)`,
+                                        description: f.description || 'Imported custom SKILL.md instruction pack.',
+                                        content: String(f.content),
+                                        enabled: true,
+                                      };
+                                    });
+                                  if (importedSkills.length > 0) {
+                                    updateSkillsList((prev) => [...importedSkills, ...prev]);
+                                    soundFX.playTaskSuccess();
+                                  }
                                 }
                               } finally {
                                 setTimeout(() => {

@@ -117,22 +117,32 @@ function setModelCooldown(model: string, ms = 90_000) {
 /**
  * Reads active SKILL.md files stored in Kibo's Skills Manager and formats them for prompt injection.
  */
-export function getActiveSkillsPromptBlock(): string {
+export function getActiveSkillsPromptBlock(scope: 'all' | 'custom_only' = 'all'): string {
   if (typeof window === 'undefined') return '';
   try {
     const raw = localStorage.getItem('kibo_skills_list');
     if (!raw) return '';
     const skills = JSON.parse(raw);
     if (!Array.isArray(skills)) return '';
-    const active = skills.filter((s: any) => s && s.enabled && s.content);
+    const active = skills.filter((s: any) => {
+      if (!s || !s.enabled || !s.content) return false;
+      if (scope === 'custom_only') {
+        // On non-web-build turns, always apply custom user-imported/created skills and non-web built-in skills,
+        // while skipping heavy frontend-only built-in packs so ordinary chat stays lean and fast.
+        if (s.builtIn && (s.id === 'skill_frontend_taste' || s.id === 'skill_interactive_game')) {
+          return false;
+        }
+      }
+      return true;
+    });
     if (active.length === 0) return '';
 
-    // Allow rich SKILL.md files (up to 6,000 chars each, 20,000 chars total across all enabled skills)
-    let remainingBudget = 20000;
+    // Allow rich stacked SKILL.md files (up to 8,000 chars each, 32,000 chars total across enabled skills)
+    let remainingBudget = 32000;
     const blocks: string[] = [];
     for (const s of active) {
       if (remainingBudget < 400) break;
-      const perSkillCap = Math.min(6000, remainingBudget);
+      const perSkillCap = Math.min(8000, remainingBudget);
       const body = String(s.content).trim().slice(0, perSkillCap);
       remainingBudget -= body.length;
       blocks.push(`### ACTIVE SKILL: ${s.name} (${s.fileName || 'SKILL.md'})\n${body}`);
@@ -141,7 +151,7 @@ export function getActiveSkillsPromptBlock(): string {
     const multiSkillDirective = active.length > 1
       ? `\n\n=== MULTI-SKILL HARMONIZATION DIRECTIVE ===\n` +
         `You have ${active.length} active skills enabled (${active.map((s: any) => s.name).join(', ')}).\n` +
-        `CRITICAL RULE: NEVER follow only one skill and ignore the others. When fulfilling design, coding, game, or UI tasks, SYNTHESIZE ALL active skills together in order - combine their visual taste, typography, motion, layout rules, and full interactivity requirements into one cohesive, production-grade result.\n` +
+        `CRITICAL RULE: NEVER follow only one skill and ignore the others. Synthesize ALL enabled skills consecutively in order - layer their visual taste, typography, motion, domain rules, and full interactivity standards into one unified, studio-grade output.\n` +
         `=== END OF MULTI-SKILL DIRECTIVE ===\n`
       : '';
 
@@ -1012,15 +1022,16 @@ export async function queryGemini(
   }
 
   const { extractedName } = extractAndSaveUserMemoryFromInput(userPrompt);
-  // Only inject heavy SKILL.md instruction packs when the user is actually requesting a build/design/code task
-  const needsSkills = /\b(build|website|webpage|landing|design|ui|ux|code|html|css|react|component|layout|redesign|clone|skill|portfolio|dashboard)\b/i.test(
+  // On web/code/game tasks inject ALL enabled skills; on general chat/writing/email/research turns
+  // inject all custom user-added skills so non-web skills work everywhere without bloating ordinary turns!
+  const needsAllSkills = /\b(build|website|webpage|landing|design|ui|ux|code|html|css|react|component|layout|redesign|clone|skill|portfolio|dashboard|game|playable|three\.?js|3d)\b/i.test(
     userPrompt || ''
   );
   const fullSystemInstruction =
     BASE_SYSTEM_INSTRUCTION +
     getUserMemoryPromptBlock() +
     formatDesktopContextBlock(opts?.desktopContext) +
-    (needsSkills ? getActiveSkillsPromptBlock() : '');
+    getActiveSkillsPromptBlock(needsAllSkills ? 'all' : 'custom_only');
 
   // Build multi-turn conversation contents (last 8 prior turns + current turn, strictly alternating roles)
   const contents: any[] = [];

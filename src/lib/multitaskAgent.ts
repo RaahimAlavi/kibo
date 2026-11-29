@@ -164,6 +164,15 @@ async function generateCustomHtmlWithGemini(
   const multiSkillGuidance = `
 === MASTER FRONTEND DESIGN & INTERACTIVITY DIRECTIVE ===
 You are an award-winning Principal Creative Technologist and Design Engineer. Follow these NON-NEGOTIABLE rules:
+0. BRIEF PRE-FLIGHT PLAN (REQUIRED BEFORE <!DOCTYPE html>):
+   Output a concise 4-line HTML comment planning your exact craft before writing HTML:
+   <!-- DESIGN PLAN:
+   Aesthetic & Palette: <specific non-generic style + exact bg/surface/ink/accent hexes>
+   Typography: <Google Fonts Display + Body pairing>
+   Layout: <asymmetric editorial structure OR 100vw x 100vh live playable game canvas>
+   Wired JS Interactivity: <every button ID/label + exact addEventListener / game loop handlers>
+   -->
+   Then immediately output the complete <!DOCTYPE html>...</html>.
 1. 100% REAL WORKING INTERACTIVITY (ZERO DEAD BUTTONS):
    - EVERY SINGLE <button>, nav link, filter tab, toggle, modal, form, and control MUST have real working JavaScript (addEventListener) inside a classic inline <script> placed right before </body>.
    - NEVER output <script type="module"> with bare or CDN ES imports (this HTML opens locally via file:// where ES module imports fail with CORS errors and make buttons dead). Always use classic <script> tags and global CDN libraries if needed.
@@ -174,7 +183,7 @@ You are an award-winning Principal Creative Technologist and Design Engineer. Fo
 3. COMPLETE UNABRIDGED CODE:
    - Never truncate or leave "// TODO" placeholders. Deliver a complete, immediately runnable <!DOCTYPE html>...</html> document with closing </script></body></html>.
 4. MULTI-SKILL SYNTHESIS:
-   - Synthesize ALL enabled SKILL.md instruction packs listed below harmoniously.
+   - Synthesize ALL enabled SKILL.md instruction packs listed below harmoniously in order.
 === END OF MASTER DIRECTIVE ===
 `;
   const fullPrompt = skillsContext
@@ -193,6 +202,7 @@ You are an award-winning Principal Creative Technologist and Design Engineer. Fo
     });
   }
 
+  let bestFallbackHtml = '';
   for (const model of HTML_BUILDER_MODELS) {
     try {
       const res = await fetch(
@@ -220,16 +230,31 @@ You are an award-winning Principal Creative Technologist and Design Engineer. Fo
       const htmlMatch =
         rawText.match(/<!DOCTYPE html>[\s\S]*<\/html>/i) ||
         rawText.match(/<html[\s\S]*<\/html>/i);
-      if (htmlMatch) return htmlMatch[0];
+      let candidate = htmlMatch ? htmlMatch[0] : '';
+      if (!candidate) {
+        const stripped = rawText.replace(/```html|```/gi, '').trim();
+        if (stripped.includes('<body') || stripped.includes('<div')) {
+          candidate = stripped.startsWith('<!DOCTYPE') ? stripped : `<!DOCTYPE html>\n<html>\n${stripped}\n</html>`;
+        }
+      }
 
-      const stripped = rawText.replace(/```html|```/gi, '').trim();
-      if (stripped.includes('<body') || stripped.includes('<div')) {
-        return stripped.startsWith('<!DOCTYPE') ? stripped : `<!DOCTYPE html>\n<html>\n${stripped}\n</html>`;
+      if (candidate) {
+        // Guard against truncated output or dead pages missing JS interactivity:
+        // keep as fallback if every model fails, but retry next model if script/closing tag was cut off.
+        const hasClosingHtml = /<\/html>/i.test(candidate);
+        const hasScriptBlock = /<script(?![^>]*\bsrc=)[\s\S]{40,}<\/script>/i.test(candidate);
+        const hasBrokenEsImport = /<script[^>]*type=["']module["'][^>]*>[\s\S]*?\bimport\s+/i.test(candidate);
+        if (hasClosingHtml && hasScriptBlock && !hasBrokenEsImport) {
+          return candidate;
+        }
+        if (!bestFallbackHtml || candidate.length > bestFallbackHtml.length) {
+          bestFallbackHtml = candidate;
+        }
       }
     } catch (_) {}
   }
 
-  return '';
+  return bestFallbackHtml;
 }
 
 class MultitaskAgentManager {

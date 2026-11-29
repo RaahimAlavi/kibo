@@ -850,65 +850,76 @@ async fn pick_file_for_convert() -> Value {
 async fn pick_skill_md_file() -> Value {
     tokio::task::spawn_blocking(|| {
         let picked = rfd::FileDialog::new()
-            .set_title("Import SKILL.md")
+            .set_title("Import SKILL.md File(s)")
             .add_filter("Markdown", &["md", "txt"])
-            .pick_file();
-        if let Some(p) = picked {
-            if let Ok(content) = std::fs::read_to_string(&p) {
-                let file_name = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("SKILL.md")
-                    .to_string();
-                let stem = p
-                    .file_stem()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("custom-skill")
-                    .to_string();
-                // Extract YAML frontmatter name/description if present (standard SKILL.md format)
-                let mut skill_name = if stem.eq_ignore_ascii_case("skill") {
-                    p.parent()
-                        .and_then(|dir| dir.file_name())
+            .pick_files();
+        if let Some(paths) = picked {
+            let mut parsed_files: Vec<Value> = Vec::new();
+            for p in paths {
+                if let Ok(content) = std::fs::read_to_string(&p) {
+                    let file_name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("SKILL.md")
+                        .to_string();
+                    let stem = p
+                        .file_stem()
                         .and_then(|n| n.to_str())
                         .unwrap_or("custom-skill")
-                        .to_string()
-                } else {
-                    stem
-                };
-                let mut skill_desc = String::new();
-                for line in content.lines().take(28) {
-                    let trimmed = line.trim();
-                    if let Some(rest) = trimmed.strip_prefix("name:") {
-                        let v = rest.trim().trim_matches('"').trim_matches('\'');
-                        if !v.is_empty() {
-                            skill_name = v.to_string();
+                        .to_string();
+                    let mut skill_name = if stem.eq_ignore_ascii_case("skill") {
+                        p.parent()
+                            .and_then(|dir| dir.file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("custom-skill")
+                            .to_string()
+                    } else {
+                        stem
+                    };
+                    let mut skill_desc = String::new();
+                    for line in content.lines().take(28) {
+                        let trimmed = line.trim();
+                        if let Some(rest) = trimmed.strip_prefix("name:") {
+                            let v = rest.trim().trim_matches('"').trim_matches('\'');
+                            if !v.is_empty() {
+                                skill_name = v.to_string();
+                            }
+                        } else if let Some(rest) = trimmed.strip_prefix("description:") {
+                            let v = rest.trim().trim_matches('"').trim_matches('\'');
+                            if !v.is_empty() {
+                                skill_desc = v.to_string();
+                            }
+                        } else if skill_desc.is_empty() && trimmed.starts_with("# ") {
+                            skill_desc = trimmed.trim_start_matches("# ").trim().to_string();
                         }
-                    } else if let Some(rest) = trimmed.strip_prefix("description:") {
-                        let v = rest.trim().trim_matches('"').trim_matches('\'');
-                        if !v.is_empty() {
-                            skill_desc = v.to_string();
-                        }
-                    } else if skill_desc.is_empty() && trimmed.starts_with("# ") {
-                        skill_desc = trimmed.trim_start_matches("# ").trim().to_string();
                     }
+                    if skill_desc.is_empty() {
+                        skill_desc = "Imported custom SKILL.md instruction pack.".to_string();
+                    }
+                    parsed_files.push(json!({
+                        "name": skill_name,
+                        "description": skill_desc,
+                        "fileName": file_name,
+                        "content": content,
+                    }));
                 }
-                if skill_desc.is_empty() {
-                    skill_desc = "Imported custom SKILL.md instruction pack.".to_string();
-                }
+            }
+            if let Some(first) = parsed_files.first() {
                 return json!({
                     "success": true,
                     "canceled": false,
-                    "name": skill_name,
-                    "description": skill_desc,
-                    "fileName": file_name,
-                    "content": content,
+                    "name": first["name"],
+                    "description": first["description"],
+                    "fileName": first["fileName"],
+                    "content": first["content"],
+                    "files": parsed_files,
                 });
             }
         }
-        json!({ "success": false, "canceled": true })
+        json!({ "success": false, "canceled": true, "files": [] })
     })
     .await
-    .unwrap_or_else(|_| json!({ "success": false, "canceled": true }))
+    .unwrap_or_else(|_| json!({ "success": false, "canceled": true, "files": [] }))
 }
 
 #[tauri::command]
