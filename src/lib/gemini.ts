@@ -38,6 +38,8 @@ export interface DesktopContextSnapshot {
   stickyNotesSummary?: string;
   todosSummary?: string;
   clipboardPreview?: string;
+  screenText?: string;
+  visibleUiElements?: string;
   gamingActive?: string;
   dndActive?: boolean;
 }
@@ -565,6 +567,7 @@ CORE INTENT RULES:
 4. LIVE CONTEXT & FOLLOW-UP RESOLUTION:
    - Use conversation history to resolve follow-ups ("actually try Reddit instead", "make it 15 minutes", "copy that to my clipboard").
    - Use LIVE DESKTOP CONTEXT to resolve pronouns like "this song" (Now Playing), "what I copied" (Clipboard), "my notes" (Sticky Notes), and "this app/page" (Active Window/URL).
+   - When Visible Screen Text (On-Device OCR) or Visible UI Controls appear in LIVE DESKTOP CONTEXT, read and use them directly to answer questions about what is on screen, explain errors, or summarize the active window without saying you cannot see the screen.
 
 TOOL ROUTING PRECISION (POSITIVE & NEGATIVE EXAMPLES):
 - "I'm doing great" / "I'm tired" -> NO TOOL. Just reply warmly. (ONLY call remember_user_fact if they explicitly share their real name or a lasting personal fact/preference.)
@@ -889,6 +892,12 @@ function formatDesktopContextBlock(ctx?: DesktopContextSnapshot): string {
   if (ctx.clipboardPreview) {
     lines.push(`Clipboard Text Preview: """${ctx.clipboardPreview.slice(0, 340)}"""`);
   }
+  if (ctx.visibleUiElements) {
+    lines.push(`Visible UI Controls (On-Device UIA): ${ctx.visibleUiElements.slice(0, 480)}`);
+  }
+  if (ctx.screenText) {
+    lines.push(`Visible Screen Text (On-Device OCR):\n"""${ctx.screenText.slice(0, 1150)}"""`);
+  }
   if (lines.length === 0) return '';
   return `\n\n=== LIVE DESKTOP CONTEXT ===\n${lines.join('\n')}\n=== END OF CONTEXT ===`;
 }
@@ -902,9 +911,10 @@ function shouldEscalateToSmartModel(
   userPrompt: string,
   history?: ChatHistoryTurn[],
   hasImage?: boolean,
-  hasAudio?: boolean
+  hasAudio?: boolean,
+  hasScreenText?: boolean
 ): boolean {
-  if (hasImage || hasAudio) return true;
+  if (hasImage || hasAudio || hasScreenText) return true;
   const p = (userPrompt || '').trim();
   if (!p) return false;
   if (p.length >= 68) return true;
@@ -912,9 +922,9 @@ function shouldEscalateToSmartModel(
   if (/\b(?:and\s+then|and\s+also|then|also|plus)\b/i.test(p) || /,\s*(?:and\s+)?\w+/.test(p)) {
     return true;
   }
-  // Contextual follow-up / pronoun / clipboard / summarization cues
+  // Contextual follow-up / pronoun / clipboard / screen / summarization cues
   if (
-    /\b(?:instead|change\s+it|make\s+it|copied|clipboard|summarize|rewrite|translate|explain|compare|difference|my\s+notes|this\s+page|this\s+link|that\s+one)\b/i.test(
+    /\b(?:instead|change\s+it|make\s+it|copied|clipboard|summarize|rewrite|translate|explain|compare|difference|my\s+notes|this\s+page|this\s+link|that\s+one|on\s+my\s+screen|this\s+error|what\s+does\s+it\s+say)\b/i.test(
       p
     )
   ) {
@@ -1026,7 +1036,8 @@ export async function queryGemini(
     userPrompt,
     priorTurns,
     Boolean(base64Image),
-    Boolean(audioPayload)
+    Boolean(audioPayload),
+    Boolean(opts?.desktopContext?.screenText)
   );
   const modelPool = useSmart ? SMART_INTENT_MODELS : VISION_AND_QUERY_MODELS;
 

@@ -90,8 +90,8 @@ impl Default for ShortcutsConfig {
 }
 
 static GAME_ACTIVE: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
-static LAST_NON_KIBO_WINDOW: Lazy<Mutex<(String, String)>> =
-    Lazy::new(|| Mutex::new((String::new(), String::new())));
+static LAST_NON_KIBO_WINDOW: Lazy<Mutex<(String, String, isize)>> =
+    Lazy::new(|| Mutex::new((String::new(), String::new(), 0)));
 
 static HITBOX: Lazy<Mutex<HitboxState>> = Lazy::new(|| {
     Mutex::new(HitboxState {
@@ -662,35 +662,75 @@ fn type_text(text: String) -> Value {
 }
 
 #[tauri::command]
+async fn scan_ui_elements(app: AppHandle) -> Value {
+    let scale = app
+        .get_webview_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0);
+    let fg = win32::get_foreground_info();
+    let fg_low = fg.proc_name.to_lowercase();
+    let target_hwnd = if fg_low == "kibo" || fg_low.is_empty() || fg.hwnd_raw == 0 {
+        LAST_NON_KIBO_WINDOW
+            .lock()
+            .map(|g| g.2)
+            .unwrap_or(0)
+    } else {
+        fg.hwnd_raw
+    };
+    match tokio::task::spawn_blocking(move || win32::scan_screen_ui_and_ocr(target_hwnd, scale))
+        .await
+    {
+        Ok(res) => serde_json::to_value(res).unwrap_or_else(|_| json!({ "ok": false, "elements": [] })),
+        Err(e) => json!({ "ok": false, "elements": [], "error": e.to_string() }),
+    }
+}
+
+#[tauri::command]
 fn execute_ui_action(
+    app: AppHandle,
     action: String,
     x: Option<i32>,
     y: Option<i32>,
     text: Option<String>,
     press_enter: Option<bool>,
 ) -> Value {
+    let scale = app
+        .get_webview_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0)
+        .clamp(0.5, 4.0);
+    let to_phys = |cx: i32, cy: i32| -> (i32, i32) {
+        (
+            ((cx as f64) * scale).round() as i32,
+            ((cy as f64) * scale).round() as i32,
+        )
+    };
     match action.as_str() {
         "click" => {
             if let (Some(cx), Some(cy)) = (x, y) {
-                win32::mouse_click(cx, cy, false, false);
+                let (px, py) = to_phys(cx, cy);
+                win32::mouse_click(px, py, false, false);
             }
             json!({ "ok": true })
         }
         "double_click" => {
             if let (Some(cx), Some(cy)) = (x, y) {
-                win32::mouse_click(cx, cy, true, false);
+                let (px, py) = to_phys(cx, cy);
+                win32::mouse_click(px, py, true, false);
             }
             json!({ "ok": true })
         }
         "right_click" => {
             if let (Some(cx), Some(cy)) = (x, y) {
-                win32::mouse_click(cx, cy, false, true);
+                let (px, py) = to_phys(cx, cy);
+                win32::mouse_click(px, py, false, true);
             }
             json!({ "ok": true })
         }
         "type" | "type_direct" => {
             if let (Some(cx), Some(cy)) = (x, y) {
-                win32::mouse_click(cx, cy, false, false);
+                let (px, py) = to_phys(cx, cy);
+                win32::mouse_click(px, py, false, false);
                 telemetry::sleep_ms(90);
             }
             if let Some(t) = text {
@@ -885,7 +925,7 @@ fn get_active_page_context() -> Value {
     let (proc_name, win_title) = if fg_low == "kibo" || fg_low.is_empty() {
         LAST_NON_KIBO_WINDOW
             .lock()
-            .map(|g| g.clone())
+            .map(|g| (g.0.clone(), g.1.clone()))
             .unwrap_or_default()
     } else {
         (fg.proc_name.clone(), fg.title.clone())
@@ -1233,7 +1273,7 @@ fn start_background_watchers(app: AppHandle) {
                 }
                 if !info.proc_name.is_empty() {
                     if let Ok(mut last_win) = LAST_NON_KIBO_WINDOW.lock() {
-                        *last_win = (info.proc_name.clone(), info.title.clone());
+                        *last_win = (info.proc_name.clone(), info.title.clone(), info.hwnd_raw);
                     }
                 }
 
@@ -1582,6 +1622,7 @@ pub fn run() {
             capture_screen,
             capture_glass_backdrop,
             type_text,
+            scan_ui_elements,
             execute_ui_action,
             open_app,
             get_installed_apps,

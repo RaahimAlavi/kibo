@@ -136,7 +136,24 @@ declare global {
       updateShortcuts?: (shortcuts: { ask?: string; circle?: string; dictate?: string }) => Promise<{ success: boolean; shortcuts: any }>;
       getShortcuts?: () => Promise<{ ask: string; circle: string; dictate: string }>;
       setLassoActive?: (active: boolean) => Promise<{ success: boolean }>;
-      scanUIElements?: () => Promise<{ ok: boolean; elements?: any[]; error?: string }>;
+      scanUIElements?: () => Promise<{
+        ok: boolean;
+        elements?: Array<{
+          id: number;
+          label: string;
+          role: string;
+          x: number;
+          y: number;
+          w: number;
+          h: number;
+          source?: string;
+        }>;
+        screenText?: string;
+        uiaCount?: number;
+        ocrCount?: number;
+        elapsedMs?: number;
+        error?: string;
+      }>;
       executeUIAction?: (payload: {
         action: 'click' | 'double_click' | 'right_click' | 'type' | 'type_direct';
         x?: number;
@@ -5819,6 +5836,41 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         desktopContext.gamingActive = gameDndRef.current.gameName;
       }
       desktopContext.dndActive = gameDndRef.current.dndActive;
+
+      // On-demand native Windows UIA + WinRT OCR screen scan (~130ms, 0% idle CPU/GPU):
+      // Triggered ONLY when the user asks about what's on screen, an error, reading/summarizing
+      // the active window/page, or spotting/clicking a visible UI control.
+      const promptForScan = (text || '').trim();
+      const needsOnDeviceScreenScan =
+        (!promptForScan && Boolean(audioPayload)) ||
+        (promptForScan.length > 0 &&
+          /\b(?:on\s+(?:my\s+)?screen|what(?:'s| is)\s+(?:on\s+)?(?:my\s+)?screen|looking\s+at|read\s+(?:this|my\s+screen|the\s+screen|the\s+error)|this\s+error|error\s+message|what\s+does\s+(?:this|it)\s+say|what(?:'s| is)\s+(?:open|showing|happening|wrong\s+here|this\s+page|this\s+window)|summarize\s+(?:this|the\s+page|the\s+screen|what\s+i'?m\s+reading)|explain\s+(?:this|the\s+error|this\s+code|this\s+screen)|fix\s+this\s+error|debug\s+this|can\s+you\s+see|see\s+my\s+screen|what\s+buttons?|visible\s+on\s+screen)\b/i.test(
+            promptForScan
+          ));
+
+      if (needsOnDeviceScreenScan && (window as any).kiboAPI?.scanUIElements) {
+        try {
+          const scanRes: any = await Promise.race([
+            (window as any).kiboAPI.scanUIElements(),
+            new Promise((resolve) => setTimeout(() => resolve(null), 1200)),
+          ]);
+          if (scanRes?.ok) {
+            if (typeof scanRes.screenText === 'string' && scanRes.screenText.trim()) {
+              desktopContext.screenText = scanRes.screenText.trim().slice(0, 1150);
+            }
+            if (Array.isArray(scanRes.elements) && scanRes.elements.length > 0) {
+              const uiSummary = scanRes.elements
+                .filter((el: any) => el && el.label && el.role !== 'OCRText')
+                .slice(0, 22)
+                .map((el: any) => `${el.role} "${String(el.label).slice(0, 36)}"`)
+                .join(', ');
+              if (uiSummary) {
+                desktopContext.visibleUiElements = uiSummary.slice(0, 480);
+              }
+            }
+          }
+        } catch (_) {}
+      }
 
       let fc: any = null;
       let allCalls: GeminiFunctionCall[] = [];

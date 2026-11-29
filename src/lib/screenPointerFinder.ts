@@ -45,34 +45,119 @@ export async function findTargetOnScreen(
   const cleanQ = (userQuery || '').trim();
   if (!cleanQ) return null;
 
-  // 1. FAST-PATH: Native Windows UIAutomation Hierarchy (<100ms)
-  if (typeof window !== 'undefined' && ((window as any).kiboAPI || (window as any).kiboAPI)?.scanUIElements) {
+  // 1. FAST-PATH: Native Windows UIAutomation + On-Device WinRT OCR (~120ms, zero cloud call)
+  const isPositionalQuery =
+    /\b(first|second|third|fourth|1st|2nd|3rd|top\s+left|top\s+right|bottom\s+left|bottom\s+right|thumbnail|video|picture|image|avatar|photo|card)\b/i.test(
+      cleanQ
+    );
+
+  if (
+    !isPositionalQuery &&
+    typeof window !== 'undefined' &&
+    (window as any).kiboAPI?.scanUIElements
+  ) {
     try {
-      const scanRes = await ((window as any).kiboAPI || (window as any).kiboAPI).scanUIElements();
+      const scanRes = await (window as any).kiboAPI.scanUIElements();
       const elements = scanRes?.elements || (Array.isArray(scanRes) ? scanRes : []);
       if (Array.isArray(elements) && elements.length > 0) {
         const qLower = cleanQ.toLowerCase();
-        const stopWords = new Set(['find', 'where', 'is', 'the', 'show', 'me', 'point', 'at', 'to', 'button', 'icon', 'item', 'click', 'look', 'for']);
-        const keywords = qLower
+        const coreTarget = qLower
+          .replace(
+            /^(?:please\s+|can\s+you\s+)?(?:find|locate|where\s+is|show\s+me|point\s+(?:at|to)|click(?:\s+on)?|press|tap|select|hit)\s+/i,
+            ''
+          )
+          .replace(/^(?:the|a|an|my)\s+/i, '')
+          .replace(/\s+(?:button|icon|tab|link|item|option|menu|field|box|input)$/i, '')
+          .trim();
+
+        const stopWords = new Set([
+          'find',
+          'locate',
+          'where',
+          'is',
+          'the',
+          'show',
+          'me',
+          'point',
+          'at',
+          'to',
+          'on',
+          'in',
+          'button',
+          'icon',
+          'item',
+          'click',
+          'look',
+          'for',
+          'tab',
+          'link',
+          'option',
+          'please',
+        ]);
+        const keywords = (coreTarget || qLower)
           .split(/[^a-z0-9]+/i)
           .filter((w) => w.length >= 2 && !stopWords.has(w));
+
+        const interactiveRoles = new Set([
+          'button',
+          'edit',
+          'hyperlink',
+          'tab',
+          'menuitem',
+          'listitem',
+          'checkbox',
+          'combobox',
+          'radiobutton',
+          'treeitem',
+          'dataitem',
+        ]);
 
         let bestEl: any = null;
         let highestScore = 0;
 
         for (const el of elements) {
           if (!el || el.w < 8 || el.h < 8) continue;
-          const label = String(el.label || '').toLowerCase();
+          const label = String(el.label || '').trim().toLowerCase();
+          if (!label) continue;
           const role = String(el.role || '').toLowerCase();
 
           let score = 0;
-          if (label === qLower) score += 20;
-          else if (label.includes(qLower) && Math.abs(label.length - qLower.length) <= 4) score += 12;
+          if (label === coreTarget || label === qLower) {
+            score += 24;
+          } else if (
+            coreTarget.length >= 3 &&
+            label.includes(coreTarget) &&
+            Math.abs(label.length - coreTarget.length) <= 6
+          ) {
+            score += 15;
+          }
 
+          let matchedKw = 0;
           for (const kw of keywords) {
-            if (label === kw) score += 8;
-            else if (label.includes(kw)) score += 3;
+            if (label === kw) {
+              score += 10;
+              matchedKw += 1;
+            } else if (new RegExp(`\\b${kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(label)) {
+              score += 7;
+              matchedKw += 1;
+            } else if (label.includes(kw)) {
+              score += 3;
+              matchedKw += 1;
+            }
             if (role.includes(kw)) score += 1;
+          }
+
+          if (keywords.length >= 2 && matchedKw === keywords.length) {
+            score += 8;
+          }
+
+          if (score > 0 && interactiveRoles.has(role)) {
+            score += 2;
+          }
+
+          // Prefer tighter UI controls over long paragraph lines when scores tie
+          if (score > 0 && label.length > 48) {
+            score -= 4;
           }
 
           if (score > highestScore) {
@@ -81,11 +166,11 @@ export async function findTargetOnScreen(
           }
         }
 
-        // Only accept UIAutomation if confidence is high (exact or tight match)
-        if (bestEl && highestScore >= 12) {
+        // Accept on-device UIA + WinRT OCR match when confidence is high
+        if (bestEl && highestScore >= 13) {
           return {
-            x: Math.round(bestEl.x), // bestEl.x is already the center coordinate
-            y: Math.round(bestEl.y), // bestEl.y is already the center coordinate
+            x: Math.round(bestEl.x), // bestEl.x is already the center coordinate in CSS logical px
+            y: Math.round(bestEl.y), // bestEl.y is already the center coordinate in CSS logical px
             width: Math.max(34, bestEl.w),
             height: Math.max(28, bestEl.h),
             label: bestEl.label || cleanQ,
@@ -95,7 +180,7 @@ export async function findTargetOnScreen(
         }
       }
     } catch (e) {
-      console.warn('UIAutomation scan fast-path skipped:', e);
+      console.warn('UIAutomation + OCR scan fast-path skipped:', e);
     }
   }
 
@@ -121,8 +206,10 @@ export async function findTargetOnScreen(
   const match = base64Img.match(/^data:(image\/[a-zA-Z0-9.+_-]+);base64,/);
   if (match) imgMime = match[1];
 
-  const screenW = typeof window !== 'undefined' ? window.innerWidth || window.screen.width : 1920;
-  const screenH = typeof window !== 'undefined' ? window.innerHeight || window.screen.height : 1080;
+  // Always map normalized 0..1000 screenshot coords to full display logical dimensions
+  // (window.innerHeight can be 580px when Kibo is in notch mode instead of fullscreen).
+  const screenW = typeof window !== 'undefined' ? window.screen?.width || window.innerWidth || 1920 : 1920;
+  const screenH = typeof window !== 'undefined' ? window.screen?.height || window.innerHeight || 1080 : 1080;
 
   const promptText = `You are Kibo, an ultra-precise Windows spatial screen locator.
 The user wants to locate or point to: "${cleanQ}".

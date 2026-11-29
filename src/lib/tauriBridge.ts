@@ -143,7 +143,7 @@ export function initTauriBridge(): void {
     openUrl: (url: string) => invoke('open_url', { url }),
     typeText: (text: string) => invoke('type_text', { text }),
     setLassoActive: (active: boolean) => invoke('set_lasso_active', { active: Boolean(active) }),
-    scanUIElements: async () => ({ ok: true, elements: [] }),
+    scanUIElements: () => invoke('scan_ui_elements'),
     executeUIAction: (payload: any) => invoke('execute_ui_action', payload || {}),
     showItemInFolder: (filePath: string) => invoke('show_item_in_folder', { filePath }),
     filterExistingFiles: (filePaths: string[]) => invoke<string[]>('filter_existing_files', { filePaths }),

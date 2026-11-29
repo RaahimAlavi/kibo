@@ -10,6 +10,7 @@ export interface UIElementNode {
   y: number;
   w: number;
   h: number;
+  source?: 'uia' | 'ocr' | string;
 }
 
 export interface AgentStepDecision {
@@ -22,14 +23,59 @@ export interface AgentStepDecision {
   latencyMs: number;
 }
 
-const FAST_CLASSIFIER_MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
-  'gemini-3-flash',
-  'gemini-2.5-flash-lite',
-  'gemini-2.5-flash',
-  'gemma-4-31b',
-];
+function findExactLocalElement(goal: string, elements: UIElementNode[]): UIElementNode | null {
+  const core = String(goal || '')
+    .toLowerCase()
+    .replace(
+      /^(?:please\s+|can\s+you\s+)?(?:click(?:\s+on)?|press|tap|select|hit|open|focus|type\s+in(?:to)?)\s+/i,
+      ''
+    )
+    .replace(/^(?:the|a|an|my)\s+/i, '')
+    .replace(/\s+(?:button|icon|tab|link|item|option|field|box|input)$/i, '')
+    .trim();
+
+  if (core.length < 2) return null;
+
+  const interactiveRoles = new Set([
+    'button',
+    'edit',
+    'hyperlink',
+    'tab',
+    'menuitem',
+    'listitem',
+    'checkbox',
+    'combobox',
+    'radiobutton',
+  ]);
+
+  let best: UIElementNode | null = null;
+  let bestScore = 0;
+
+  for (const el of elements) {
+    const label = String(el.label || '').trim().toLowerCase();
+    if (!label) continue;
+    const role = String(el.role || '').toLowerCase();
+    let score = 0;
+
+    if (label === core) {
+      score = 26;
+    } else if (core.length >= 4 && label.includes(core) && Math.abs(label.length - core.length) <= 4) {
+      score = 18;
+    } else {
+      continue;
+    }
+
+    if (interactiveRoles.has(role)) score += 3;
+    if (el.source === 'uia') score += 2;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = el;
+    }
+  }
+
+  return bestScore >= 20 ? best : null;
+}
 
 async function classifyNextElement(
   goal: string,
@@ -109,11 +155,11 @@ async function classifyNextElement(
     } catch (_) {}
   }
 
-  // 2. Fast Classifier with Vision Fallback Option
+  // 2. Fast Classifier over native UIA + WinRT OCR elements (using sticky Gemini fallback pool)
   const prompt = `Goal: "${goal}"
 ${historyStr}
 
-Accessible UI Elements (ID, Role, Label, Coords):
+On-Device Scanned UI Elements (ID, Role, Label, Coords):
 ${compactState}
 
 Rules:
@@ -125,26 +171,17 @@ Rules:
 Output ONLY valid JSON:
 {"id": 0, "p": 0.95, "action": "click", "text": "", "pressEnter": false}`;
 
-  for (const model of FAST_CLASSIFIER_MODELS) {
+  if (geminiKey && geminiKey.trim()) {
     try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiKey.trim())}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ role: 'user', parts: [{ text: prompt }] }],
-            generationConfig: {
-              temperature: 0.0,
-              maxOutputTokens: 60,
-            },
-          }),
-        }
+      const { text: raw } = await callGeminiWithFallback(
+        geminiKey,
+        VISION_AND_QUERY_MODELS,
+        [{ role: 'user', parts: [{ text: prompt }] }],
+        undefined,
+        undefined,
+        undefined,
+        { maxOutputTokens: 70, timeoutMs: 4500 }
       );
-
-      if (!res.ok) continue;
-      const data = await res.json();
-      const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
       const jsonMatch = raw.match(/\{[\s\S]*?\}/);
       if (jsonMatch) {
         const parsed = JSON.parse(jsonMatch[0]);
@@ -239,17 +276,29 @@ export async function executeDirectComputerAction(
       const scanRes = await api.scanUIElements();
       const elements: UIElementNode[] = scanRes?.elements || [];
       if (elements.length > 0) {
-        const decision = await classifyNextElement(targetDesc, elements, [], apiKey);
-        if (typeof decision.choiceId === 'number') {
-          const matched = elements.find((e) => e.id === decision.choiceId);
-          if (matched) {
-            targetCoords = {
-              x: matched.x,
-              y: matched.y,
-              width: matched.w,
-              height: matched.h,
-              label: matched.label,
-            };
+        // 0ms exact-match local fast-path (no LLM round-trip when label matches directly)
+        const exactMatch = findExactLocalElement(targetDesc, elements);
+        if (exactMatch) {
+          targetCoords = {
+            x: exactMatch.x,
+            y: exactMatch.y,
+            width: exactMatch.w,
+            height: exactMatch.h,
+            label: exactMatch.label,
+          };
+        } else {
+          const decision = await classifyNextElement(targetDesc, elements, [], apiKey);
+          if (typeof decision.choiceId === 'number') {
+            const matched = elements.find((e) => e.id === decision.choiceId);
+            if (matched) {
+              targetCoords = {
+                x: matched.x,
+                y: matched.y,
+                width: matched.w,
+                height: matched.h,
+                label: matched.label,
+              };
+            }
           }
         }
       }

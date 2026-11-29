@@ -56,7 +56,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, SetCursorPos, SetWindowPos,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetCursorPos, SetWindowPos,
     SystemParametersInfoW, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
     SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION,
@@ -68,6 +68,7 @@ pub struct ForegroundInfo {
     pub proc_name: String,
     pub class_name: String,
     pub fullscreen: bool,
+    pub hwnd_raw: isize,
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -379,6 +380,7 @@ pub fn get_foreground_info() -> ForegroundInfo {
                 proc_name: String::new(),
                 class_name: String::new(),
                 fullscreen: false,
+                hwnd_raw: 0,
             };
         }
 
@@ -429,6 +431,7 @@ pub fn get_foreground_info() -> ForegroundInfo {
             proc_name,
             class_name,
             fullscreen,
+            hwnd_raw: hwnd.0 as isize,
         }
     }
 }
@@ -1148,7 +1151,7 @@ pub fn mouse_click(x: i32, y: i32, double_click: bool, right_click: bool) {
     }
 }
 
-pub fn capture_primary_screen_jpeg_data_url() -> Result<String, String> {
+fn capture_primary_screen_bgra() -> Result<(Vec<u8>, i32, i32), String> {
     unsafe {
         let width = GetSystemMetrics(SM_CXSCREEN);
         let height = GetSystemMetrics(SM_CYSCREEN);
@@ -1203,41 +1206,47 @@ pub fn capture_primary_screen_jpeg_data_url() -> Result<String, String> {
             return Err("BitBlt/GetDIBits failed".into());
         }
 
-        let mut rgb_bytes = Vec::with_capacity((width * height * 3) as usize);
-        for chunk in bgra.chunks_exact(4) {
-            rgb_bytes.push(chunk[2]);
-            rgb_bytes.push(chunk[1]);
-            rgb_bytes.push(chunk[0]);
-        }
-
-        let img: ImageBuffer<Rgb<u8>, Vec<u8>> =
-            ImageBuffer::from_raw(width as u32, height as u32, rgb_bytes)
-                .ok_or_else(|| "Failed to build RGB buffer".to_string())?;
-
-        // Downscale wide displays slightly to keep vision payloads fast (<250 KB)
-        let final_img = if width > 1440 {
-            let new_h = ((height as f64) * (1440.0 / width as f64)).round() as u32;
-            image::imageops::resize(&img, 1440, new_h, image::imageops::FilterType::Triangle)
-        } else {
-            img
-        };
-
-        let mut out = Cursor::new(Vec::new());
-        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 78);
-        encoder
-            .encode(
-                final_img.as_raw(),
-                final_img.width(),
-                final_img.height(),
-                image::ExtendedColorType::Rgb8,
-            )
-            .map_err(|e| e.to_string())?;
-
-        Ok(format!(
-            "data:image/jpeg;base64,{}",
-            BASE64.encode(out.into_inner())
-        ))
+        Ok((bgra, width, height))
     }
+}
+
+pub fn capture_primary_screen_jpeg_data_url() -> Result<String, String> {
+    let (bgra, width, height) = capture_primary_screen_bgra()?;
+
+    let mut rgb_bytes = Vec::with_capacity((width * height * 3) as usize);
+    for chunk in bgra.chunks_exact(4) {
+        rgb_bytes.push(chunk[2]);
+        rgb_bytes.push(chunk[1]);
+        rgb_bytes.push(chunk[0]);
+    }
+
+    let img: ImageBuffer<Rgb<u8>, Vec<u8>> =
+        ImageBuffer::from_raw(width as u32, height as u32, rgb_bytes)
+            .ok_or_else(|| "Failed to build RGB buffer".to_string())?;
+
+    // Downscale wide displays slightly to keep vision payloads fast (<250 KB)
+    let final_img = if width > 1440 {
+        let new_h = ((height as f64) * (1440.0 / width as f64)).round() as u32;
+        image::imageops::resize(&img, 1440, new_h, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+
+    let mut out = Cursor::new(Vec::new());
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 78);
+    encoder
+        .encode(
+            final_img.as_raw(),
+            final_img.width(),
+            final_img.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| e.to_string())?;
+
+    Ok(format!(
+        "data:image/jpeg;base64,{}",
+        BASE64.encode(out.into_inner())
+    ))
 }
 
 /// Ultra-fast (<4ms) capture of only the top-center desktop strip behind Kibo's notch,
@@ -1525,5 +1534,626 @@ pub fn power_action(action: &str) -> Result<(), String> {
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UIElementNode {
+    pub id: usize,
+    pub label: String,
+    pub role: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenScanResult {
+    pub ok: bool,
+    pub elements: Vec<UIElementNode>,
+    pub screen_text: String,
+    pub uia_count: usize,
+    pub ocr_count: usize,
+    pub elapsed_ms: u64,
+    pub screen_width: i32,
+    pub screen_height: i32,
+    pub scale_factor: f64,
+}
+
+#[derive(Debug, Clone)]
+struct RawUiBox {
+    label: String,
+    role: String,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    is_uia: bool,
+}
+
+fn clean_ui_label(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut last_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn scan_uia_elements(target_hwnd: isize, sw: i32, sh: i32) -> Vec<RawUiBox> {
+    use std::collections::VecDeque;
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationElement, UIA_ButtonControlTypeId,
+        UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DataItemControlTypeId,
+        UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId,
+        UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_SliderControlTypeId,
+        UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+        UIA_TreeItemControlTypeId,
+    };
+
+    let start = Instant::now();
+    let budget = Duration::from_millis(125);
+    const MAX_VISITED: usize = 440;
+    const MAX_DEPTH: u8 = 13;
+    const MAX_ELEMENTS: usize = 130;
+    const MAX_SIBLINGS_PER_NODE: usize = 55;
+
+    let mut results: Vec<RawUiBox> = Vec::new();
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+
+        let automation: IUIAutomation = match CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL) {
+            Ok(a) => a,
+            Err(_) => return results,
+        };
+
+        let root_el: Option<IUIAutomationElement> = if target_hwnd != 0
+            && IsWindow(HWND(target_hwnd as *mut _)).as_bool()
+        {
+            automation
+                .ElementFromHandle(HWND(target_hwnd as *mut _))
+                .ok()
+        } else {
+            None
+        }
+        .or_else(|| automation.GetFocusedElement().ok())
+        .or_else(|| automation.GetRootElement().ok());
+
+        let root = match root_el {
+            Some(r) => r,
+            None => return results,
+        };
+
+        let walker = match automation.ControlViewWalker() {
+            Ok(w) => w,
+            Err(_) => return results,
+        };
+
+        let mut queue: VecDeque<(IUIAutomationElement, u8)> = VecDeque::new();
+        queue.push_back((root, 0));
+        let mut visited: usize = 0;
+
+        while let Some((el, depth)) = queue.pop_front() {
+            if visited >= MAX_VISITED || results.len() >= MAX_ELEMENTS || start.elapsed() >= budget
+            {
+                break;
+            }
+            visited += 1;
+
+            if let Ok(ctrl_type) = el.CurrentControlType() {
+                let role_opt: Option<(&'static str, bool)> = if ctrl_type == UIA_ButtonControlTypeId
+                {
+                    Some(("Button", true))
+                } else if ctrl_type == UIA_EditControlTypeId {
+                    Some(("Edit", true))
+                } else if ctrl_type == UIA_HyperlinkControlTypeId {
+                    Some(("Hyperlink", true))
+                } else if ctrl_type == UIA_TabItemControlTypeId {
+                    Some(("Tab", true))
+                } else if ctrl_type == UIA_MenuItemControlTypeId {
+                    Some(("MenuItem", true))
+                } else if ctrl_type == UIA_ListItemControlTypeId {
+                    Some(("ListItem", true))
+                } else if ctrl_type == UIA_CheckBoxControlTypeId {
+                    Some(("CheckBox", true))
+                } else if ctrl_type == UIA_ComboBoxControlTypeId {
+                    Some(("ComboBox", true))
+                } else if ctrl_type == UIA_RadioButtonControlTypeId {
+                    Some(("RadioButton", true))
+                } else if ctrl_type == UIA_SliderControlTypeId {
+                    Some(("Slider", true))
+                } else if ctrl_type == UIA_SplitButtonControlTypeId {
+                    Some(("Button", true))
+                } else if ctrl_type == UIA_TreeItemControlTypeId {
+                    Some(("TreeItem", true))
+                } else if ctrl_type == UIA_DataItemControlTypeId {
+                    Some(("DataItem", true))
+                } else if ctrl_type == UIA_TextControlTypeId {
+                    Some(("Text", false))
+                } else {
+                    None
+                };
+
+                if let Some((role_str, is_interactive)) = role_opt {
+                    let offscreen = el
+                        .CurrentIsOffscreen()
+                        .map(|b| b.as_bool())
+                        .unwrap_or(false);
+                    let enabled = el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+
+                    if !offscreen && enabled {
+                        if let Ok(rect) = el.CurrentBoundingRectangle() {
+                            let w = rect.right - rect.left;
+                            let h = rect.bottom - rect.top;
+                            let on_screen = rect.right > 0
+                                && rect.bottom > 0
+                                && rect.left < sw
+                                && rect.top < sh;
+                            let not_huge =
+                                !(w > (sw * 92 / 100) && h > (sh * 85 / 100));
+
+                            if w >= 8 && h >= 8 && on_screen && not_huge {
+                                let raw_name = el
+                                    .CurrentName()
+                                    .map(|b| b.to_string())
+                                    .unwrap_or_default();
+                                let mut label = clean_ui_label(&raw_name, 80);
+                                if label.is_empty() && role_str == "Edit" {
+                                    label = "Text Input".to_string();
+                                }
+
+                                let valid_text_node = is_interactive
+                                    || (label.chars().count() >= 2 && h <= 96 && w <= sw * 75 / 100);
+
+                                if !label.is_empty() && valid_text_node {
+                                    results.push(RawUiBox {
+                                        label,
+                                        role: role_str.to_string(),
+                                        left: rect.left.max(0),
+                                        top: rect.top.max(0),
+                                        right: rect.right.min(sw),
+                                        bottom: rect.bottom.min(sh),
+                                        is_uia: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if depth < MAX_DEPTH {
+                if let Ok(mut child) = walker.GetFirstChildElement(&el) {
+                    let mut sib_count = 0usize;
+                    loop {
+                        queue.push_back((child.clone(), depth + 1));
+                        sib_count += 1;
+                        if sib_count >= MAX_SIBLINGS_PER_NODE || queue.len() >= MAX_VISITED * 2 {
+                            break;
+                        }
+                        match walker.GetNextSiblingElement(&child) {
+                            Ok(next) => child = next,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    results
+}
+
+fn scan_screen_ocr_elements(sw: i32, sh: i32) -> (Vec<RawUiBox>, String) {
+    let (raw_bgra, cap_w, cap_h) = match capture_primary_screen_bgra() {
+        Ok(v) => v,
+        Err(_) => return (Vec::new(), String::new()),
+    };
+
+    // Keep OCR fast and crisp by capping width at 1920px (no-op on 1080p/1366p displays)
+    let (mut ocr_bgra, ocr_w, ocr_h) = if cap_w > 1920 {
+        let target_w = 1920u32;
+        let target_h = ((cap_h as f64) * (1920.0 / cap_w as f64)).round().max(1.0) as u32;
+        if let Some(buf) =
+            ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(cap_w as u32, cap_h as u32, raw_bgra)
+        {
+            let resized =
+                image::imageops::resize(&buf, target_w, target_h, image::imageops::FilterType::Triangle);
+            (resized.into_raw(), target_w as i32, target_h as i32)
+        } else {
+            return (Vec::new(), String::new());
+        }
+    } else {
+        (raw_bgra, cap_w, cap_h)
+    };
+
+    // Force opaque alpha so WinRT SoftwareBitmap retains every GDI pixel cleanly
+    for px in ocr_bgra.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+
+    let scale_x = (cap_w as f64) / (ocr_w.max(1) as f64);
+    let scale_y = (cap_h as f64) / (ocr_h.max(1) as f64);
+
+    run_ocr_on_bgra(&ocr_bgra, ocr_w, ocr_h, sw, sh, scale_x, scale_y)
+}
+
+fn run_ocr_on_bgra(
+    ocr_bgra: &[u8],
+    ocr_w: i32,
+    ocr_h: i32,
+    sw: i32,
+    sh: i32,
+    scale_x: f64,
+    scale_y: f64,
+) -> (Vec<RawUiBox>, String) {
+    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Storage::Streams::DataWriter;
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+
+    let writer = match DataWriter::new() {
+        Ok(w) => w,
+        Err(_) => return (Vec::new(), String::new()),
+    };
+    if writer.WriteBytes(ocr_bgra).is_err() {
+        return (Vec::new(), String::new());
+    }
+    let ibuf = match writer.DetachBuffer() {
+        Ok(b) => b,
+        Err(_) => return (Vec::new(), String::new()),
+    };
+    let bmp = match SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+        &ibuf,
+        BitmapPixelFormat::Bgra8,
+        ocr_w,
+        ocr_h,
+        BitmapAlphaMode::Premultiplied,
+    )
+    .or_else(|_| SoftwareBitmap::CreateCopyFromBuffer(&ibuf, BitmapPixelFormat::Bgra8, ocr_w, ocr_h))
+    {
+        Ok(b) => b,
+        Err(_) => return (Vec::new(), String::new()),
+    };
+
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages().ok().or_else(|| {
+        let langs = OcrEngine::AvailableRecognizerLanguages().ok()?;
+        let count = langs.Size().unwrap_or(0);
+        let mut fallback_any = None;
+        for i in 0..count {
+            if let Ok(lang) = langs.GetAt(i) {
+                let tag = lang
+                    .LanguageTag()
+                    .map(|t| t.to_string().to_lowercase())
+                    .unwrap_or_default();
+                if tag.starts_with("en") {
+                    if let Ok(eng) = OcrEngine::TryCreateFromLanguage(&lang) {
+                        return Some(eng);
+                    }
+                }
+                if fallback_any.is_none() {
+                    fallback_any = OcrEngine::TryCreateFromLanguage(&lang).ok();
+                }
+            }
+        }
+        fallback_any
+    });
+
+    let engine = match engine {
+        Some(e) => e,
+        None => return (Vec::new(), String::new()),
+    };
+
+    let res = match engine.RecognizeAsync(&bmp).and_then(|op| op.get()) {
+        Ok(r) => r,
+        Err(_) => return (Vec::new(), String::new()),
+    };
+
+    let mut boxes: Vec<RawUiBox> = Vec::new();
+    let mut text_lines: Vec<(i32, i32, String)> = Vec::new();
+
+    if let Ok(lines) = res.Lines() {
+        let line_count = lines.Size().unwrap_or(0);
+        for li in 0..line_count {
+            let line = match lines.GetAt(li) {
+                Ok(l) => l,
+                Err(_) => continue,
+            };
+
+            let full_line = line
+                .Text()
+                .map(|t| clean_ui_label(&t.to_string(), 140))
+                .unwrap_or_default();
+            if full_line.is_empty() {
+                continue;
+            }
+
+            let words = match line.Words() {
+                Ok(w) => w,
+                Err(_) => continue,
+            };
+            let word_count = words.Size().unwrap_or(0);
+            if word_count == 0 {
+                continue;
+            }
+
+            // Collect words and split horizontal nav bars / toolbars into separate clickable clusters
+            struct WordBox {
+                text: String,
+                x: f64,
+                y: f64,
+                r: f64,
+                b: f64,
+                h: f64,
+            }
+            let mut wboxes: Vec<WordBox> = Vec::with_capacity(word_count as usize);
+            let mut line_min_x = f64::MAX;
+            let mut line_min_y = f64::MAX;
+
+            for wi in 0..word_count {
+                if let Ok(word) = words.GetAt(wi) {
+                    let wt = word
+                        .Text()
+                        .map(|t| clean_ui_label(&t.to_string(), 60))
+                        .unwrap_or_default();
+                    if wt.is_empty() {
+                        continue;
+                    }
+                    if let Ok(rc) = word.BoundingRect() {
+                        let x = rc.X as f64;
+                        let y = rc.Y as f64;
+                        let w = rc.Width as f64;
+                        let h = rc.Height as f64;
+                        if w >= 2.0 && h >= 4.0 {
+                            line_min_x = line_min_x.min(x);
+                            line_min_y = line_min_y.min(y);
+                            wboxes.push(WordBox {
+                                text: wt,
+                                x,
+                                y,
+                                r: x + w,
+                                b: y + h,
+                                h,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if wboxes.is_empty() {
+                continue;
+            }
+
+            let phys_line_y = (line_min_y * scale_y).round() as i32;
+            let phys_line_x = (line_min_x * scale_x).round() as i32;
+            if full_line.chars().any(|c| c.is_alphanumeric()) {
+                text_lines.push((phys_line_y, phys_line_x, full_line));
+            }
+
+            let mut cluster_text = wboxes[0].text.clone();
+            let mut c_left = wboxes[0].x;
+            let mut c_top = wboxes[0].y;
+            let mut c_right = wboxes[0].r;
+            let mut c_bottom = wboxes[0].b;
+            let mut c_h_sum = wboxes[0].h;
+            let mut c_words = 1usize;
+
+            let push_cluster =
+                |label_raw: &str, l: f64, t: f64, r: f64, b: f64, out: &mut Vec<RawUiBox>| {
+                    let label = clean_ui_label(label_raw, 80);
+                    let alnum_count = label.chars().filter(|c| c.is_alphanumeric()).count();
+                    if alnum_count < 2 {
+                        return;
+                    }
+                    let pl = (l * scale_x).round().clamp(0.0, sw as f64) as i32;
+                    let pt = (t * scale_y).round().clamp(0.0, sh as f64) as i32;
+                    let pr = (r * scale_x).round().clamp(0.0, sw as f64) as i32;
+                    let pb = (b * scale_y).round().clamp(0.0, sh as f64) as i32;
+                    let pw = pr - pl;
+                    let ph = pb - pt;
+                    if pw >= 10 && ph >= 8 && pw < (sw * 85 / 100) {
+                        out.push(RawUiBox {
+                            label,
+                            role: "OCRText".to_string(),
+                            left: pl,
+                            top: pt,
+                            right: pr,
+                            bottom: pb,
+                            is_uia: false,
+                        });
+                    }
+                };
+
+            for wb in wboxes.iter().skip(1) {
+                let avg_h = c_h_sum / (c_words as f64);
+                let horiz_gap = (wb.x - c_right).max(c_left - wb.r);
+                let split_thresh = (avg_h * 1.35).max(14.0);
+                let same_cluster = horiz_gap <= split_thresh && c_words < 9;
+
+                if same_cluster {
+                    cluster_text.push(' ');
+                    cluster_text.push_str(&wb.text);
+                    c_left = c_left.min(wb.x);
+                    c_top = c_top.min(wb.y);
+                    c_right = c_right.max(wb.r);
+                    c_bottom = c_bottom.max(wb.b);
+                    c_h_sum += wb.h;
+                    c_words += 1;
+                } else {
+                    push_cluster(&cluster_text, c_left, c_top, c_right, c_bottom, &mut boxes);
+                    cluster_text = wb.text.clone();
+                    c_left = wb.x;
+                    c_top = wb.y;
+                    c_right = wb.r;
+                    c_bottom = wb.b;
+                    c_h_sum = wb.h;
+                    c_words = 1;
+                }
+            }
+            push_cluster(&cluster_text, c_left, c_top, c_right, c_bottom, &mut boxes);
+        }
+    }
+
+    // Sort readable text lines top-to-bottom, left-to-right for clean LLM screen context
+    text_lines.sort_by_key(|(y, x, _)| (*y / 14, *x));
+    let mut digest = String::new();
+    let mut prev_norm = String::new();
+    for (_, _, line) in text_lines {
+        let norm = line.to_lowercase();
+        if norm == prev_norm {
+            continue;
+        }
+        prev_norm = norm;
+        if !digest.is_empty() {
+            digest.push('\n');
+        }
+        if digest.len() + line.len() > 1250 {
+            let remaining = 1250usize.saturating_sub(digest.len());
+            if remaining > 20 {
+                digest.extend(line.chars().take(remaining));
+            }
+            break;
+        }
+        digest.push_str(&line);
+    }
+
+    (boxes, digest)
+}
+
+/// Hybrid on-device screen scanner: runs Windows UI Automation (interactive accessibility tree)
+/// and Windows WinRT OCR (on-device screen text + word-cluster boxes) in parallel, merges &
+/// deduplicates overlapping nodes, and converts physical coordinates to CSS logical pixels.
+pub fn scan_screen_ui_and_ocr(target_hwnd: isize, dpi_scale: f64) -> ScreenScanResult {
+    let t0 = Instant::now();
+    let (sw, sh) = get_primary_screen_size();
+    let safe_scale = if dpi_scale.is_finite() && dpi_scale > 0.25 && dpi_scale <= 4.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+
+    let (uia_boxes, (ocr_boxes, screen_text)) = std::thread::scope(|s| {
+        let uia_handle = s.spawn(|| scan_uia_elements(target_hwnd, sw, sh));
+        let ocr_handle = s.spawn(|| scan_screen_ocr_elements(sw, sh));
+        let uia_res = uia_handle.join().unwrap_or_default();
+        let ocr_res = ocr_handle.join().unwrap_or_else(|_| (Vec::new(), String::new()));
+        (uia_res, ocr_res)
+    });
+
+    let mut merged: Vec<RawUiBox> = Vec::with_capacity((uia_boxes.len() + ocr_boxes.len()).min(180));
+    let mut uia_kept = 0usize;
+    let mut ocr_kept = 0usize;
+
+    // 1. Add UIA elements first (highest precision for native controls, inputs, tabs, menus)
+    for b in uia_boxes {
+        let b_cx = (b.left + b.right) / 2;
+        let b_cy = (b.top + b.bottom) / 2;
+        let b_low = b.label.to_lowercase();
+        let dup = merged.iter().any(|m| {
+            let m_cx = (m.left + m.right) / 2;
+            let m_cy = (m.top + m.bottom) / 2;
+            (b_cx - m_cx).abs() <= 14
+                && (b_cy - m_cy).abs() <= 14
+                && m.label.to_lowercase() == b_low
+        });
+        if !dup {
+            merged.push(b);
+            uia_kept += 1;
+            if merged.len() >= 110 {
+                break;
+            }
+        }
+    }
+
+    // 2. Append OCR word-clusters that aren't already covered by an overlapping UIA element
+    for b in ocr_boxes {
+        if merged.len() >= 165 {
+            break;
+        }
+        let b_cx = (b.left + b.right) / 2;
+        let b_cy = (b.top + b.bottom) / 2;
+        let b_area = ((b.right - b.left).max(1) as i64) * ((b.bottom - b.top).max(1) as i64);
+        let b_low = b.label.to_lowercase();
+
+        let covered = merged.iter().any(|m| {
+            if !m.is_uia {
+                return false;
+            }
+            let center_inside =
+                b_cx >= m.left - 4 && b_cx <= m.right + 4 && b_cy >= m.top - 4 && b_cy <= m.bottom + 4;
+            let inter_w = (b.right.min(m.right) - b.left.max(m.left)).max(0) as i64;
+            let inter_h = (b.bottom.min(m.bottom) - b.top.max(m.top)).max(0) as i64;
+            let inter_area = inter_w * inter_h;
+            let overlap_ratio = (inter_area as f64) / (b_area as f64);
+
+            if !center_inside && overlap_ratio < 0.55 {
+                return false;
+            }
+            let m_low = m.label.to_lowercase();
+            m_low == b_low
+                || m_low.contains(&b_low)
+                || b_low.contains(&m_low)
+                || (overlap_ratio > 0.72 && m.role != "Text")
+        });
+
+        if !covered {
+            merged.push(b);
+            ocr_kept += 1;
+        }
+    }
+
+    let elements: Vec<UIElementNode> = merged
+        .into_iter()
+        .enumerate()
+        .map(|(id, b)| {
+            let phys_w = (b.right - b.left).max(8);
+            let phys_h = (b.bottom - b.top).max(8);
+            let phys_cx = b.left + phys_w / 2;
+            let phys_cy = b.top + phys_h / 2;
+            UIElementNode {
+                id,
+                label: b.label,
+                role: b.role,
+                x: ((phys_cx as f64) / safe_scale).round() as i32,
+                y: ((phys_cy as f64) / safe_scale).round() as i32,
+                w: ((phys_w as f64) / safe_scale).round().max(8.0) as i32,
+                h: ((phys_h as f64) / safe_scale).round().max(8.0) as i32,
+                source: if b.is_uia {
+                    "uia".to_string()
+                } else {
+                    "ocr".to_string()
+                },
+            }
+        })
+        .collect();
+
+    ScreenScanResult {
+        ok: true,
+        elements,
+        screen_text,
+        uia_count: uia_kept,
+        ocr_count: ocr_kept,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        screen_width: ((sw as f64) / safe_scale).round() as i32,
+        screen_height: ((sh as f64) / safe_scale).round() as i32,
+        scale_factor: safe_scale,
     }
 }
