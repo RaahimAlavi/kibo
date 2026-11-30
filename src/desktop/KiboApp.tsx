@@ -12277,34 +12277,52 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                         <input
                           ref={skillFileInputRef}
                           type="file"
+                          multiple
                           accept=".md,.markdown,.txt"
                           style={{ display: 'none' }}
                           onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (!f) return;
-                            const reader = new FileReader();
-                            reader.onload = () => {
-                              const content = String(reader.result || '');
-                              if (content.trim()) {
-                                const baseName = f.name.replace(/\.(md|markdown|txt)$/i, '');
-                                const newSkill: KiboSkillItem = {
-                                  id: `skill_${Date.now()}`,
-                                  name: `${baseName} (SKILL.md)`,
-                                  description: 'Imported custom SKILL.md instruction pack.',
-                                  content,
-                                  enabled: true,
-                                };
-                                updateSkillsList((prev) => [newSkill, ...prev]);
-                                soundFX.playTaskSuccess();
-                              }
-                            };
-                            reader.readAsText(f);
+                            const files = Array.from(e.target.files || []);
+                            if (files.length === 0) return;
+                            const now = Date.now();
+                            files.forEach((f, idx) => {
+                              const reader = new FileReader();
+                              reader.onload = () => {
+                                const content = String(reader.result || '');
+                                if (content.trim()) {
+                                  let skillName = f.name.replace(/\.(md|markdown|txt)$/i, '');
+                                  let skillDesc = '';
+                                  for (const rawLine of content.split(/\r?\n/).slice(0, 28)) {
+                                    const line = rawLine.trim();
+                                    if (/^name:/i.test(line)) {
+                                      const v = line.replace(/^name:/i, '').trim().replace(/^['"]|['"]$/g, '');
+                                      if (v) skillName = v;
+                                    } else if (/^description:/i.test(line)) {
+                                      const v = line.replace(/^description:/i, '').trim().replace(/^['"]|['"]$/g, '');
+                                      if (v) skillDesc = v;
+                                    } else if (!skillDesc && line.startsWith('# ')) {
+                                      skillDesc = line.slice(2).trim();
+                                    }
+                                  }
+                                  const newSkill: KiboSkillItem = {
+                                    id: `skill_${now}_${idx}`,
+                                    name: skillName.includes('SKILL.md') ? skillName : `${skillName} (SKILL.md)`,
+                                    description: skillDesc || 'Imported custom SKILL.md instruction pack.',
+                                    content,
+                                    enabled: true,
+                                  };
+                                  updateSkillsList((prev) => [newSkill, ...prev]);
+                                  soundFX.playTaskSuccess();
+                                }
+                              };
+                              reader.readAsText(f);
+                            });
                             e.target.value = '';
                           }}
                         />
                         <button
                           type="button"
-                          onClick={async () => {
+                          onClick={async (e) => {
+                            e.stopPropagation();
                             if (window.kiboAPI?.pickSkillMdFile) {
                               isNativeDialogOpenRef.current = true;
                               try {
@@ -12333,10 +12351,13 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                                     soundFX.playTaskSuccess();
                                   }
                                 }
+                              } catch (_) {
+                                // Fallback to browser file input if native picker errors
+                                skillFileInputRef.current?.click();
                               } finally {
                                 setTimeout(() => {
                                   isNativeDialogOpenRef.current = false;
-                                }, 350);
+                                }, 450);
                               }
                             } else {
                               skillFileInputRef.current?.click();

@@ -798,9 +798,38 @@ async fn convert_file(payload: Value) -> Value {
     services::convert_file(payload).await
 }
 
+/// Runs native Windows `rfd::FileDialog` on a dedicated clean STA COM thread so it NEVER
+/// hits `RPC_E_CHANGED_MODE` on Tokio blocking threads previously initialized as MTA.
+async fn run_sta_dialog<T, F>(f: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Com::{
+                CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+            };
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let res = f();
+            if hr.is_ok() {
+                CoUninitialize();
+            }
+            let _ = tx.send(res);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = tx.send(f());
+        }
+    });
+    rx.await.ok()
+}
+
 #[tauri::command]
 async fn pick_file_for_convert() -> Value {
-    tokio::task::spawn_blocking(|| {
+    run_sta_dialog(|| {
         let picked = rfd::FileDialog::new()
             .set_title("Select Files to Convert with Kibo")
             .pick_files();
@@ -843,15 +872,16 @@ async fn pick_file_for_convert() -> Value {
         json!({ "success": false, "canceled": true, "files": [] })
     })
     .await
-    .unwrap_or_else(|_| json!({ "success": false, "canceled": true, "files": [] }))
+    .unwrap_or_else(|| json!({ "success": false, "canceled": true, "files": [] }))
 }
 
 #[tauri::command]
 async fn pick_skill_md_file() -> Value {
-    tokio::task::spawn_blocking(|| {
+    run_sta_dialog(|| {
         let picked = rfd::FileDialog::new()
             .set_title("Import SKILL.md File(s)")
-            .add_filter("Markdown", &["md", "txt"])
+            .add_filter("Skill / Markdown Files", &["md", "markdown", "txt"])
+            .add_filter("All Files", &["*"])
             .pick_files();
         if let Some(paths) = picked {
             let mut parsed_files: Vec<Value> = Vec::new();
@@ -919,12 +949,12 @@ async fn pick_skill_md_file() -> Value {
         json!({ "success": false, "canceled": true, "files": [] })
     })
     .await
-    .unwrap_or_else(|_| json!({ "success": false, "canceled": true, "files": [] }))
+    .unwrap_or_else(|| json!({ "success": false, "canceled": true, "files": [] }))
 }
 
 #[tauri::command]
 async fn pick_wallpaper_files() -> Vec<String> {
-    tokio::task::spawn_blocking(|| {
+    run_sta_dialog(|| {
         rfd::FileDialog::new()
             .set_title("Select Wallpapers for Kibo")
             .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
