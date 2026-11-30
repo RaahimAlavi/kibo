@@ -800,11 +800,20 @@ async fn convert_file(payload: Value) -> Value {
 
 /// Runs native Windows `rfd::FileDialog` on a dedicated clean STA COM thread so it NEVER
 /// hits `RPC_E_CHANGED_MODE` on Tokio blocking threads previously initialized as MTA.
-async fn run_sta_dialog<T, F>(f: F) -> Option<T>
+/// Temporarily drops Kibo's `HWND_TOPMOST` while the picker is open so the File Explorer
+/// dialog ALWAYS appears cleanly on top of Kibo's notch, then restores always-on-top on close.
+async fn run_sta_dialog<T, F>(app: &AppHandle, f: F) -> Option<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_always_on_top(false);
+        if let Ok(hwnd) = win.hwnd() {
+            win32::force_window_topmost(hwnd.0 as isize, false);
+        }
+    }
+
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         #[cfg(windows)]
@@ -824,12 +833,22 @@ where
             let _ = tx.send(f());
         }
     });
-    rx.await.ok()
+
+    let result = rx.await.ok();
+
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_always_on_top(true);
+        if let Ok(hwnd) = win.hwnd() {
+            win32::force_window_topmost(hwnd.0 as isize, true);
+        }
+    }
+
+    result
 }
 
 #[tauri::command]
-async fn pick_file_for_convert() -> Value {
-    run_sta_dialog(|| {
+async fn pick_file_for_convert(app: AppHandle) -> Value {
+    run_sta_dialog(&app, || {
         let picked = rfd::FileDialog::new()
             .set_title("Select Files to Convert with Kibo")
             .pick_files();
@@ -876,8 +895,8 @@ async fn pick_file_for_convert() -> Value {
 }
 
 #[tauri::command]
-async fn pick_skill_md_file() -> Value {
-    run_sta_dialog(|| {
+async fn pick_skill_md_file(app: AppHandle) -> Value {
+    run_sta_dialog(&app, || {
         let picked = rfd::FileDialog::new()
             .set_title("Import SKILL.md File(s)")
             .add_filter("Skill / Markdown Files", &["md", "markdown", "txt"])
@@ -953,8 +972,8 @@ async fn pick_skill_md_file() -> Value {
 }
 
 #[tauri::command]
-async fn pick_wallpaper_files() -> Vec<String> {
-    run_sta_dialog(|| {
+async fn pick_wallpaper_files(app: AppHandle) -> Vec<String> {
+    run_sta_dialog(&app, || {
         rfd::FileDialog::new()
             .set_title("Select Wallpapers for Kibo")
             .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
