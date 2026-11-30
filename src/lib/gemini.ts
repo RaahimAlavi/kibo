@@ -1075,7 +1075,7 @@ export async function queryGemini(
         mode: 'AUTO',
       },
     },
-    { maxOutputTokens: needsSkills ? 1024 : useSmart ? 480 : 280, timeoutMs: 9500 }
+    { maxOutputTokens: needsAllSkills ? 1024 : useSmart ? 480 : 280, timeoutMs: 9500 }
   );
 
   const resParts: any[] = data?.candidates?.[0]?.content?.parts || [];
