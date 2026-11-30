@@ -138,9 +138,45 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+unsafe fn primary_display_is_igpu() -> bool {
+    let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+        return false;
+    };
+    let mut fallback_is_igpu: Option<bool> = None;
+    for adapter_idx in 0..8 {
+        let Ok(adapter1) = factory.EnumAdapters1(adapter_idx) else {
+            break;
+        };
+        let Ok(adesc) = adapter1.GetDesc1() else {
+            continue;
+        };
+        // NVIDIA (0x10DE) or any adapter with >= 2 GiB dedicated VRAM is a discrete GPU
+        let is_igpu = adesc.VendorId != 0x10DE && adesc.DedicatedVideoMemory < (2 * 1024 * 1024 * 1024);
+        for out_idx in 0..8 {
+            let Ok(output) = adapter1.EnumOutputs(out_idx) else {
+                break;
+            };
+            let Ok(odesc) = output.GetDesc() else {
+                continue;
+            };
+            if !odesc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            let r = odesc.DesktopCoordinates;
+            if 0 >= r.left && 0 < r.right && 0 >= r.top && 0 < r.bottom {
+                return is_igpu;
+            }
+            if fallback_is_igpu.is_none() {
+                fallback_is_igpu = Some(is_igpu);
+            }
+        }
+    }
+    fallback_is_igpu.unwrap_or(false)
+}
+
 unsafe fn create_primary_output_duplication() -> Option<(ID3D11Device, IDXGIOutputDuplication)> {
     let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-    // Target the monitor containing the foreground window (falls back to primary monitor 0,0)
+    // Target the monitor containing the foreground window first, then try every other desktop output
     let fg = GetForegroundWindow();
     let target_pt = if !fg.0.is_null() {
         let mut rc = RECT::default();
@@ -153,8 +189,8 @@ unsafe fn create_primary_output_duplication() -> Option<(ID3D11Device, IDXGIOutp
         (0, 0)
     };
 
-    let mut fallback: Option<(IDXGIAdapter, IDXGIOutput1)> = None;
-    let mut chosen: Option<(IDXGIAdapter, IDXGIOutput1)> = None;
+    let mut preferred: Vec<(IDXGIAdapter, IDXGIOutput1)> = Vec::new();
+    let mut others: Vec<(IDXGIAdapter, IDXGIOutput1)> = Vec::new();
 
     for adapter_idx in 0..8 {
         let Ok(adapter1) = factory.EnumAdapters1(adapter_idx) else {
@@ -182,36 +218,38 @@ unsafe fn create_primary_output_duplication() -> Option<(ID3D11Device, IDXGIOutp
                 && target_pt.1 >= r.top
                 && target_pt.1 < r.bottom
             {
-                chosen = Some((adapter.clone(), output1));
-                break;
+                preferred.push((adapter.clone(), output1));
+            } else {
+                others.push((adapter.clone(), output1));
             }
-            if fallback.is_none() {
-                fallback = Some((adapter.clone(), output1));
-            }
-        }
-        if chosen.is_some() {
-            break;
         }
     }
 
-    let (adapter, output1) = chosen.or(fallback)?;
+    preferred.extend(others);
     let feature_levels = [D3D_FEATURE_LEVEL_11_0];
-    let mut device: Option<ID3D11Device> = None;
-    D3D11CreateDevice(
-        &adapter,
-        D3D_DRIVER_TYPE_UNKNOWN,
-        None,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        Some(&feature_levels),
-        D3D11_SDK_VERSION,
-        Some(&mut device),
-        None,
-        None,
-    )
-    .ok()?;
-    let device = device?;
-    let dupl = output1.DuplicateOutput(&device).ok()?;
-    Some((device, dupl))
+    for (adapter, output1) in preferred {
+        let mut device: Option<ID3D11Device> = None;
+        if D3D11CreateDevice(
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            None,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&feature_levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+        .is_ok()
+        {
+            if let Some(device) = device {
+                if let Ok(dupl) = output1.DuplicateOutput(&device) {
+                    return Some((device, dupl));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Official, non-admin, 100% anti-cheat safe DXGI Output Duplication FPS counter.
@@ -267,9 +305,10 @@ pub fn sample_live_dxgi_fps() -> Option<DxgiFpsSample> {
                                 let _ = dupl.ReleaseFrame();
                             }
 
-                            if frame_info.LastPresentTime != 0
-                                && frame_info.LastPresentTime != last_present_time
-                            {
+                            let has_new_present = (frame_info.LastPresentTime != 0
+                                && frame_info.LastPresentTime != last_present_time)
+                                || frame_info.AccumulatedFrames > 0;
+                            if has_new_present {
                                 let count = frame_info.AccumulatedFrames.max(1).min(60);
                                 let dt_ms = if last_present_time != 0 {
                                     (now.duration_since(last_present_instant).as_secs_f64() * 1000.0)
@@ -277,7 +316,11 @@ pub fn sample_live_dxgi_fps() -> Option<DxgiFpsSample> {
                                 } else {
                                     0.0
                                 };
-                                last_present_time = frame_info.LastPresentTime;
+                                if frame_info.LastPresentTime != 0 {
+                                    last_present_time = frame_info.LastPresentTime;
+                                } else {
+                                    last_present_time = last_present_time.wrapping_add(1);
+                                }
                                 last_present_instant = now;
                                 events.push((now, count, dt_ms));
                             }
@@ -354,8 +397,9 @@ pub fn sample_live_dxgi_fps() -> Option<DxgiFpsSample> {
                     }
                 }
 
-                // Short yield keeps CPU <0.2% while AccumulatedFrames captures 240-500+ FPS accurately
-                std::thread::sleep(Duration::from_millis(6));
+                // AcquireNextFrame(110) already kernel-blocks until the next frame; tiny 2ms yield
+                // keeps CPU <0.2% while tracking 180Hz-360Hz frame pacing smoothly.
+                std::thread::sleep(Duration::from_millis(2));
             }
         });
     }
@@ -1428,11 +1472,17 @@ pub fn set_dark_mode_enabled(dark: bool) -> Result<(), String> {
 /// Registers Kibo's own executable with Windows' documented Power Saving (iGPU) preference
 /// if the user has not already configured a custom Graphics setting. On dual-GPU Optimus laptops
 /// this keeps Kibo on the same integrated GPU as DWM, eliminating cross-GPU PCIe Copy overhead.
+/// Matches Kibo's DirectX GPU preference to whichever GPU actually drives the primary monitor:
+/// - On Hybrid Optimus laptops (primary display wired to iGPU): sets `GpuPreference=1;` so Kibo
+///   shares DWM's iGPU and eliminates cross-GPU PCIe Copy overhead.
+/// - On Desktops / MUX-switched laptops (primary display wired to dGPU like RTX 5060): clears any
+///   stale `GpuPreference=1;` so Kibo shares DWM's dGPU directly AND DXGI Output Duplication FPS works!
 pub fn ensure_power_saving_gpu_preference() {
     unsafe {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
+        let is_igpu_primary = primary_display_is_igpu();
         let exe_str = exe.to_string_lossy().to_string();
         let subkey = to_wide(r"Software\Microsoft\DirectX\UserGpuPreferences");
         let val_name = to_wide(&exe_str);
@@ -1446,22 +1496,36 @@ pub fn ensure_power_saving_gpu_preference() {
         )
         .is_ok()
         {
-            let mut size: u32 = 0;
-            let already_set = RegQueryValueExW(
+            let mut buf = [0u16; 64];
+            let mut size: u32 = (buf.len() * 2) as u32;
+            let existing = if RegQueryValueExW(
                 hkey,
                 PCWSTR(val_name.as_ptr()),
                 None,
                 None,
-                None,
+                Some(buf.as_mut_ptr() as *mut u8),
                 Some(&mut size),
             )
             .is_ok()
-                && size > 0;
-            if !already_set {
-                let pref = to_wide("GpuPreference=1;");
-                let bytes: &[u8] =
-                    std::slice::from_raw_parts(pref.as_ptr() as *const u8, pref.len() * 2);
-                let _ = RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), 0, REG_SZ, Some(bytes));
+                && size >= 2
+            {
+                let u16_len = ((size as usize) / 2).min(buf.len());
+                let s = String::from_utf16_lossy(&buf[..u16_len]);
+                Some(s.trim_end_matches('\0').to_string())
+            } else {
+                None
+            };
+
+            if is_igpu_primary {
+                if existing.is_none() {
+                    let pref = to_wide("GpuPreference=1;");
+                    let bytes: &[u8] =
+                        std::slice::from_raw_parts(pref.as_ptr() as *const u8, pref.len() * 2);
+                    let _ = RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), 0, REG_SZ, Some(bytes));
+                }
+            } else if existing.as_deref() == Some("GpuPreference=1;") {
+                // Remove stale power-saving pin on dGPU-wired monitors so DXGI DuplicateOutput & DWM share the dGPU
+                let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
             }
             let _ = RegCloseKey(hkey);
         }

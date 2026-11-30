@@ -100,21 +100,28 @@ pub fn start_ping_watcher_once() {
 
     std::thread::spawn(|| {
         use std::net::{SocketAddr, TcpStream};
-        let targets: [SocketAddr; 2] = [
-            "1.1.1.1:443".parse().unwrap(),
-            "8.8.8.8:443".parse().unwrap(),
+        // Probe multiple Anycast DNS edges and keep the closest (lowest RTT) route so a single
+        // misrouted carrier hop (e.g. 195ms to 1.1.1.1:443) never skews network latency.
+        let targets: [SocketAddr; 4] = [
+            "8.8.8.8:53".parse().unwrap(),
+            "1.1.1.1:53".parse().unwrap(),
+            "1.0.0.1:53".parse().unwrap(),
+            "9.9.9.9:53".parse().unwrap(),
         ];
         loop {
-            let mut measured: Option<i32> = None;
+            let mut best_ms: Option<i32> = None;
             for addr in &targets {
                 let t0 = Instant::now();
-                if TcpStream::connect_timeout(addr, Duration::from_millis(900)).is_ok() {
-                    measured = Some(t0.elapsed().as_millis().clamp(1, 999) as i32);
-                    break;
+                if TcpStream::connect_timeout(addr, Duration::from_millis(650)).is_ok() {
+                    let ms = t0.elapsed().as_millis().clamp(1, 999) as i32;
+                    best_ms = Some(match best_ms {
+                        Some(prev) => prev.min(ms),
+                        None => ms,
+                    });
                 }
             }
             if let Ok(mut slot) = LATEST_PING_MS.lock() {
-                *slot = measured;
+                *slot = best_ms;
             }
             std::thread::sleep(Duration::from_secs(3));
         }

@@ -1974,9 +1974,22 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         setShortcutsPaused(Boolean(stored.kibo_shortcuts_config.pausedAll));
       }
       if (stored.kibo_game_hud_config && typeof stored.kibo_game_hud_config === 'object') {
-        const merged = { ...DEFAULT_GAME_HUD_CONFIG, ...stored.kibo_game_hud_config };
+        const rawHud = stored.kibo_game_hud_config as Partial<GameHudConfig>;
+        const needsV2 = !rawHud.hudV2Migrated;
+        const merged: GameHudConfig = {
+          ...DEFAULT_GAME_HUD_CONFIG,
+          ...rawHud,
+          style: rawHud.style || 'ghost',
+          // Migrate legacy top-center 'notch' default to 'top-right' once so competitive scoreboards are unobstructed
+          layout: needsV2 && (!rawHud.layout || rawHud.layout === 'notch') ? 'top-right' : (rawHud.layout || 'top-right'),
+          showGraph: needsV2 ? false : Boolean(rawHud.showGraph),
+          hudV2Migrated: true,
+        };
         setGameHudConfig(merged);
         localStorage.setItem('kibo_game_hud_config', JSON.stringify(merged));
+        if (needsV2) {
+          api?.saveStoredSettings?.({ kibo_game_hud_config: merged });
+        }
       }
       if (typeof stored.kibo_volume_hud_enabled === 'boolean') {
         setVolumeHudEnabled(stored.kibo_volume_hud_enabled);
@@ -2198,7 +2211,18 @@ export const KiboApp: React.FC<KiboAppProps> = ({
   const [gameHudConfig, setGameHudConfig] = useState<GameHudConfig>(() => {
     try {
       const raw = localStorage.getItem('kibo_game_hud_config');
-      if (raw) return { ...DEFAULT_GAME_HUD_CONFIG, ...JSON.parse(raw) };
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<GameHudConfig>;
+        const needsV2 = !parsed.hudV2Migrated;
+        return {
+          ...DEFAULT_GAME_HUD_CONFIG,
+          ...parsed,
+          style: parsed.style || 'ghost',
+          layout: needsV2 && (!parsed.layout || parsed.layout === 'notch') ? 'top-right' : (parsed.layout || 'top-right'),
+          showGraph: needsV2 ? false : Boolean(parsed.showGraph),
+          hudV2Migrated: true,
+        };
+      }
     } catch (_) {}
     return DEFAULT_GAME_HUD_CONFIG;
   });
@@ -5707,7 +5731,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     : showVolumeHudInNotch
     ? 38
     : showGameHudInNotch
-    ? 36
+    ? 26
     : notchApiAlert
     ? 40
     : timerAlarmRinging
@@ -9300,7 +9324,6 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     roamingStage !== 'IDLE' ||
     (isWallpaperRippling && Boolean(ripplingWallpaperUrl)) ||
     agentTasks.length > 0 ||
-    (shouldPollGameStats && gameHudConfig.layout === 'corner') ||
     dictationState !== 'idle' ||
     hasBottomVoiceOverlay;
 
@@ -9401,7 +9424,19 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         // Critically-damped zero-undershoot curve when closing big notch -> tucked pill (silky iOS glide, zero twitch)
         const closeCurve = 'cubic-bezier(0.32, 0.72, 0, 1)';
         const activeCurve = isCompactTarget ? closeCurve : openCurve;
-        const useFrosted = glassEnabled && !isTuckedSliver && bootPhase !== 'sleeping';
+        // Disable frosted glass backdrop during Game Stats HUD so game scoreboard colors never bleed through as purple/pink haze
+        const useFrosted = glassEnabled && !isTuckedSliver && !showGameHudInNotch && bootPhase !== 'sleeping';
+        const hideTopNotchForCornerGaming =
+          !isSettingsOnlyWindow &&
+          gamingShieldState.active &&
+          gameHudConfig.enabled &&
+          gameHudConfig.layout !== 'notch' &&
+          !isExpanded &&
+          !showMediaNotch &&
+          !showProactiveBanner &&
+          !showNotchNotification &&
+          !isCompactAskBar &&
+          !showVolumeHudInNotch;
         const tintAlpha = Math.min(0.88, Math.max(0.28, 0.24 + (glassTint / 100) * 0.68)).toFixed(2);
         const innerBaseBg = isFloating ? 'rgba(11, 12, 15, 0.94)' : '#0A0A0D';
         const frostedTintBg = `linear-gradient(180deg, rgba(255,255,255,0.09) 0px, rgba(255,255,255,0.03) 36px, rgba(0,0,0,0.06) 140px), rgba(12, 13, 18, ${tintAlpha})`;
@@ -9445,8 +9480,8 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                   : isFloating
                   ? '0 24px 60px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.20)'
                   : '0 18px 34px -10px rgba(0, 0, 0, 0.52)',
-                opacity: isCinemaMode && !isCinemaPeek ? 0.02 : 1,
-                pointerEvents: isCinemaMode && !isCinemaPeek ? 'none' : 'auto',
+                opacity: (isCinemaMode && !isCinemaPeek) || hideTopNotchForCornerGaming ? 0 : 1,
+                pointerEvents: (isCinemaMode && !isCinemaPeek) || hideTopNotchForCornerGaming ? 'none' : 'auto',
                 transition: `width ${activeDurMs}ms ${activeCurve}, height ${activeDurMs}ms ${activeCurve}, margin-top ${activeDurMs}ms ${activeCurve}, ${radiusEase}, box-shadow ${activeDurMs}ms ease, opacity 0.2s ease`,
                 zIndex: onboardingStep !== null ? 9999 : undefined,
                 ['--kibo-anim-ms' as any]: `${activeDurMs}ms`,

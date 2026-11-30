@@ -1,11 +1,12 @@
 // src/components/KiboGameStatsHud.tsx
-// 100% Anti-Cheat Safe External Game Stats HUD (Read-Only OS/Vendor Telemetry, Zero Injection, Zero Neon)
+// 100% Anti-Cheat Safe External Game Stats HUD (Read-Only OS/Vendor Telemetry, Zero Injection, Zero Distraction)
 import React from 'react';
 
 export interface GameHudConfig {
   enabled: boolean;
   previewOnDesktop: boolean;
   layout: 'notch' | 'top-left' | 'top-right';
+  style: 'ghost' | 'stealth' | 'stack';
   clickThrough: boolean;
   showFps: boolean;
   showGpu: boolean;
@@ -14,12 +15,14 @@ export interface GameHudConfig {
   showRam: boolean;
   showPing: boolean;
   showGraph: boolean;
+  hudV2Migrated?: boolean;
 }
 
 export const DEFAULT_GAME_HUD_CONFIG: GameHudConfig = {
   enabled: true,
   previewOnDesktop: false,
-  layout: 'notch',
+  layout: 'top-right',
+  style: 'ghost',
   clickThrough: true,
   showFps: true,
   showGpu: true,
@@ -27,7 +30,8 @@ export const DEFAULT_GAME_HUD_CONFIG: GameHudConfig = {
   showCpu: true,
   showRam: true,
   showPing: true,
-  showGraph: true,
+  showGraph: false,
+  hudV2Migrated: true,
 };
 
 export interface GameTelemetryData {
@@ -51,15 +55,15 @@ export interface GameTelemetryData {
 }
 
 export function estimateGameHudNotchWidth(cfg: GameHudConfig, dndActive = false): number {
-  let w = dndActive ? 98 : 68; // status dot + game tag (+ optional DND badge) + padding
-  if (cfg.showFps) w += 126;
-  if (cfg.showGpu) w += 110;
-  if (cfg.showVram) w += 72;
-  if (cfg.showCpu) w += 64;
-  if (cfg.showRam) w += 74;
-  if (cfg.showPing) w += 64;
-  if (cfg.showGraph) w += 64;
-  return Math.max(240, Math.min(720, w));
+  let w = dndActive ? 54 : 26;
+  if (cfg.showFps) w += 84;
+  if (cfg.showGpu) w += 96;
+  if (cfg.showVram) w += 64;
+  if (cfg.showCpu) w += 58;
+  if (cfg.showRam) w += 64;
+  if (cfg.showPing) w += 52;
+  if (cfg.showGraph) w += 54;
+  return Math.max(190, Math.min(580, w));
 }
 
 interface KiboGameStatsHudProps {
@@ -73,36 +77,39 @@ interface KiboGameStatsHudProps {
 export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
   stats,
   config,
-  gameName,
   dndActive = false,
   mode,
 }) => {
+  const hudStyle = config.style || 'ghost';
+  const isGhost = hudStyle === 'ghost';
+  const isStack = hudStyle === 'stack' && mode === 'corner';
+
   const tempColor =
     stats.gpuTempC == null
-      ? '#E4E4E7'
-      : stats.gpuTempC >= 85
+      ? 'rgba(244, 244, 245, 0.72)'
+      : stats.gpuTempC >= 86
       ? '#FB7185'
-      : stats.gpuTempC >= 74
+      : stats.gpuTempC >= 78
       ? '#FBBF24'
-      : '#E4E4E7';
+      : 'rgba(244, 244, 245, 0.76)';
 
   const pingColor =
     stats.pingMs == null
-      ? '#A1A1AA'
-      : stats.pingMs >= 115
+      ? 'rgba(244, 244, 245, 0.5)'
+      : stats.pingMs >= 120
       ? '#FB7185'
-      : stats.pingMs >= 65
+      : stats.pingMs >= 75
       ? '#FBBF24'
-      : '#30D158';
+      : '#E4E4E7';
 
   // Build crisp minimalist SVG sparkline path from recent frametimes (ms)
   const sparkPoints = (() => {
-    const hist = stats.historyMs && stats.historyMs.length > 1 ? stats.historyMs : [16.6, 16.6];
-    const maxVal = Math.max(33.3, ...hist);
-    const minVal = Math.min(4.0, ...hist);
+    const hist = stats.historyMs && stats.historyMs.length > 1 ? stats.historyMs : [8.3, 8.3];
+    const maxVal = Math.max(24.0, ...hist);
+    const minVal = Math.min(3.0, ...hist);
     const span = Math.max(1, maxVal - minVal);
-    const w = 48;
-    const h = 14;
+    const w = 40;
+    const h = 11;
     return hist
       .map((val, idx) => {
         const x = (idx / Math.max(1, hist.length - 1)) * w;
@@ -113,177 +120,268 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
       .join(' ');
   })();
 
-  const cleanTag = gameName
-    ? gameName.replace(/\.exe$/i, '').slice(0, 10).toUpperCase()
-    : 'HUD';
+  const textShadow = isGhost
+    ? '0 1px 3px rgba(0, 0, 0, 0.92), 0 0 10px rgba(0, 0, 0, 0.65)'
+    : 'none';
 
   const monoNum: React.CSSProperties = {
     fontFamily: "var(--kibo-font-mono, 'JetBrains Mono', monospace)",
     fontVariantNumeric: 'tabular-nums',
-    fontWeight: 700,
-    fontSize: 11.5,
-    color: '#F4F4F5',
+    fontWeight: 600,
+    fontSize: 10.5,
+    color: 'rgba(250, 250, 250, 0.92)',
     letterSpacing: '-0.02em',
+    textShadow,
+    lineHeight: 1,
   };
 
   const labelStyle: React.CSSProperties = {
-    fontSize: 9.5,
+    fontFamily: "var(--kibo-font-mono, 'JetBrains Mono', monospace)",
+    fontSize: 8.5,
     fontWeight: 600,
-    color: 'rgba(244, 244, 245, 0.5)',
-    letterSpacing: '0.03em',
+    color: 'rgba(244, 244, 245, 0.46)',
+    letterSpacing: '0.05em',
     textTransform: 'uppercase',
+    textShadow,
+    lineHeight: 1,
   };
 
-  const sep = (
+  const dotSep = (
     <span
       style={{
-        width: 1,
-        height: 12,
-        background: 'rgba(255, 255, 255, 0.12)',
+        width: isGhost ? 2 : 1,
+        height: isGhost ? 2 : 10,
+        borderRadius: isGhost ? '50%' : 1,
+        background: isGhost ? 'rgba(255, 255, 255, 0.24)' : 'rgba(255, 255, 255, 0.1)',
         flexShrink: 0,
       }}
     />
   );
 
-  const metricsContent = (
-    <>
-      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
-        <span
-          style={{
-            width: 6,
-            height: 6,
-            borderRadius: '50%',
-            background: '#30D158',
-            flexShrink: 0,
-          }}
-        />
-        <span
-          style={{
-            fontSize: 9.5,
-            fontWeight: 700,
-            color: 'rgba(244, 244, 245, 0.72)',
-            letterSpacing: '0.05em',
-            maxWidth: 62,
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-            whiteSpace: 'nowrap',
-          }}
-        >
-          {cleanTag}
-        </span>
-        {dndActive && (
-          <span
-            style={{
-              fontSize: 8.5,
-              fontWeight: 700,
-              color: '#FBBF24',
-              background: 'rgba(245, 158, 11, 0.16)',
-              border: '1px solid rgba(245, 158, 11, 0.34)',
-              borderRadius: 4,
-              padding: '1px 4px',
-              letterSpacing: '0.04em',
-              lineHeight: 1.2,
-              flexShrink: 0,
-            }}
-          >
-            DND
+  // Compact vertical micro-stack (Top-Left or Top-Right corner - ultra low horizontal footprint)
+  if (isStack) {
+    const isRight = config.layout === 'top-right';
+    const rows: Array<{ label: string; value: React.ReactNode }> = [];
+    if (config.showFps) {
+      rows.push({
+        label: 'FPS',
+        value: (
+          <span style={{ ...monoNum, color: '#FFFFFF', fontWeight: 700, fontSize: 11.5 }}>
+            {stats.fps > 0 ? stats.fps : '--'}
           </span>
-        )}
-      </div>
-
-      {config.showFps && (
-        <>
-          {sep}
-          <div style={{ display: 'inline-flex', alignItems: 'baseline', gap: 4, flexShrink: 0 }}>
-            <span style={{ ...monoNum, color: '#FFFFFF', fontSize: 12.5 }}>
-              {stats.fps > 0 ? stats.fps : '--'}
-            </span>
-            <span style={labelStyle}>FPS</span>
-            {stats.fps > 0 && (
-              <span style={{ ...monoNum, fontSize: 10, color: 'rgba(244,244,245,0.58)', fontWeight: 600 }}>
-                {stats.frametimeMs.toFixed(1)}ms
-              </span>
-            )}
-          </div>
-        </>
-      )}
-
-      {config.showGpu && (
-        <>
-          {sep}
-          <div style={{ display: 'inline-flex', alignItems: 'baseline', gap: 4, flexShrink: 0 }}>
-            <span style={labelStyle}>GPU</span>
+        ),
+      });
+    }
+    if (config.showGpu) {
+      rows.push({
+        label: 'GPU',
+        value: (
+          <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: 4 }}>
             <span style={monoNum}>{stats.gpuPercent}%</span>
             {stats.gpuTempC != null && (
-              <span style={{ ...monoNum, fontSize: 10.5, color: tempColor }}>{stats.gpuTempC}°C</span>
+              <span style={{ ...monoNum, fontSize: 9.5, color: tempColor }}>{stats.gpuTempC}°</span>
             )}
-          </div>
-        </>
-      )}
+          </span>
+        ),
+      });
+    }
+    if (config.showVram) {
+      rows.push({ label: 'VRM', value: <span style={monoNum}>{stats.vramUsedGb}G</span> });
+    }
+    if (config.showCpu) {
+      rows.push({ label: 'CPU', value: <span style={monoNum}>{stats.cpuPercent}%</span> });
+    }
+    if (config.showRam) {
+      rows.push({ label: 'RAM', value: <span style={monoNum}>{stats.ramUsedGb}G</span> });
+    }
+    if (config.showPing) {
+      rows.push({
+        label: 'NET',
+        value: (
+          <span style={{ ...monoNum, color: pingColor }}>
+            {stats.pingMs != null ? `${stats.pingMs}ms` : '--'}
+          </span>
+        ),
+      });
+    }
 
-      {config.showVram && (
-        <>
-          {sep}
-          <div style={{ display: 'inline-flex', alignItems: 'baseline', gap: 4, flexShrink: 0 }}>
-            <span style={labelStyle}>VRAM</span>
-            <span style={monoNum}>{stats.vramUsedGb}G</span>
-          </div>
-        </>
-      )}
-
-      {config.showCpu && (
-        <>
-          {sep}
-          <div style={{ display: 'inline-flex', alignItems: 'baseline', gap: 4, flexShrink: 0 }}>
-            <span style={labelStyle}>CPU</span>
-            <span style={monoNum}>{stats.cpuPercent}%</span>
-          </div>
-        </>
-      )}
-
-      {config.showRam && (
-        <>
-          {sep}
-          <div style={{ display: 'inline-flex', alignItems: 'baseline', gap: 4, flexShrink: 0 }}>
-            <span style={labelStyle}>RAM</span>
-            <span style={monoNum}>{stats.ramUsedGb}G</span>
-          </div>
-        </>
-      )}
-
-      {config.showPing && (
-        <>
-          {sep}
-          <div style={{ display: 'inline-flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
-            <span style={{ ...monoNum, color: pingColor }}>
-              {stats.pingMs != null ? `${stats.pingMs}` : '--'}
-            </span>
-            <span style={labelStyle}>MS</span>
-          </div>
-        </>
-      )}
-
-      {config.showGraph && (
-        <>
-          {sep}
-          <svg
-            width="48"
-            height="14"
-            viewBox="0 0 48 14"
-            style={{ flexShrink: 0, overflow: 'visible' }}
-            aria-hidden="true"
+    return (
+      <div
+        style={{
+          position: 'fixed',
+          top: 10,
+          left: isRight ? undefined : 12,
+          right: isRight ? 12 : undefined,
+          zIndex: 45,
+          pointerEvents: 'none',
+          userSelect: 'none',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 3,
+          minWidth: 104,
+          padding: '6px 9px',
+          borderRadius: 8,
+          background: 'rgba(8, 9, 12, 0.54)',
+          border: '1px solid rgba(255, 255, 255, 0.07)',
+          boxShadow: '0 6px 20px rgba(0, 0, 0, 0.32)',
+        }}
+      >
+        {rows.map((r) => (
+          <div
+            key={r.label}
+            style={{
+              display: 'flex',
+              alignItems: 'baseline',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}
           >
-            <polyline
-              fill="none"
-              stroke="rgba(244, 244, 245, 0.78)"
-              strokeWidth="1.4"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              points={sparkPoints}
+            <span style={labelStyle}>{r.label}</span>
+            {r.value}
+          </div>
+        ))}
+        {dndActive && (
+          <div
+            style={{
+              marginTop: 1,
+              paddingTop: 3,
+              borderTop: '1px solid rgba(255, 255, 255, 0.07)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+            }}
+          >
+            <span style={{ ...labelStyle, color: 'rgba(251, 191, 36, 0.78)' }}>DND</span>
+            <span
+              style={{
+                width: 5,
+                height: 5,
+                borderRadius: '50%',
+                background: '#FBBF24',
+                opacity: 0.85,
+              }}
             />
-          </svg>
-        </>
-      )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // Horizontal ultra-minimal metrics strip (Ghost or Stealth)
+  const items: React.ReactNode[] = [];
+
+  if (config.showFps) {
+    items.push(
+      <div key="fps" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
+        <span style={{ ...monoNum, color: '#FFFFFF', fontSize: 11.5, fontWeight: 700 }}>
+          {stats.fps > 0 ? stats.fps : '--'}
+        </span>
+        <span style={labelStyle}>FPS</span>
+      </div>
+    );
+  }
+
+  if (config.showGpu) {
+    items.push(
+      <div key="gpu" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
+        <span style={labelStyle}>GPU</span>
+        <span style={monoNum}>{stats.gpuPercent}%</span>
+        {stats.gpuTempC != null && (
+          <span style={{ ...monoNum, fontSize: 9.5, color: tempColor }}>{stats.gpuTempC}°</span>
+        )}
+      </div>
+    );
+  }
+
+  if (config.showVram) {
+    items.push(
+      <div key="vram" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
+        <span style={labelStyle}>VRM</span>
+        <span style={monoNum}>{stats.vramUsedGb}G</span>
+      </div>
+    );
+  }
+
+  if (config.showCpu) {
+    items.push(
+      <div key="cpu" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
+        <span style={labelStyle}>CPU</span>
+        <span style={monoNum}>{stats.cpuPercent}%</span>
+      </div>
+    );
+  }
+
+  if (config.showRam) {
+    items.push(
+      <div key="ram" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
+        <span style={labelStyle}>RAM</span>
+        <span style={monoNum}>{stats.ramUsedGb}G</span>
+      </div>
+    );
+  }
+
+  if (config.showPing) {
+    items.push(
+      <div key="ping" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 2, flexShrink: 0 }}>
+        <span style={{ ...monoNum, color: pingColor }}>
+          {stats.pingMs != null ? `${stats.pingMs}` : '--'}
+        </span>
+        <span style={labelStyle}>MS</span>
+      </div>
+    );
+  }
+
+  if (config.showGraph && stats.fps > 0) {
+    items.push(
+      <svg
+        key="graph"
+        width="40"
+        height="11"
+        viewBox="0 0 40 11"
+        style={{ flexShrink: 0, overflow: 'visible', opacity: 0.72 }}
+        aria-hidden="true"
+      >
+        <polyline
+          fill="none"
+          stroke="rgba(244, 244, 245, 0.78)"
+          strokeWidth="1.25"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          points={sparkPoints}
+        />
+      </svg>
+    );
+  }
+
+  if (dndActive) {
+    items.push(
+      <div
+        key="dnd"
+        title="Auto-DND Active"
+        style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}
+      >
+        <span
+          style={{
+            width: 5,
+            height: 5,
+            borderRadius: '50%',
+            background: '#FBBF24',
+            opacity: 0.85,
+          }}
+        />
+        <span style={{ ...labelStyle, color: 'rgba(251, 191, 36, 0.82)' }}>DND</span>
+      </div>
+    );
+  }
+
+  const metricsRow = (
+    <>
+      {items.map((node, i) => (
+        <React.Fragment key={i}>
+          {i > 0 && dotSep}
+          {node}
+        </React.Fragment>
+      ))}
     </>
   );
 
@@ -296,42 +394,44 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          gap: 10,
-          padding: '0 14px',
+          gap: 8,
+          padding: '0 12px',
           boxSizing: 'border-box',
           pointerEvents: 'none',
           userSelect: 'none',
         }}
       >
-        {metricsContent}
+        {metricsRow}
       </div>
     );
   }
 
-  // Standalone Corner Pill (Top-Left or Top-Right, strictly click-through!)
+  // Standalone Corner Telemetry Strip (Top-Right or Top-Left, strictly click-through!)
   const isRight = config.layout === 'top-right';
   return (
     <div
       style={{
         position: 'fixed',
-        top: 14,
-        left: isRight ? undefined : 16,
-        right: isRight ? 16 : undefined,
+        top: 8,
+        left: isRight ? undefined : 12,
+        right: isRight ? 12 : undefined,
         zIndex: 45,
         pointerEvents: 'none',
         userSelect: 'none',
         display: 'inline-flex',
         alignItems: 'center',
-        gap: 10,
-        height: 34,
-        padding: '0 14px',
-        borderRadius: 12,
-        background: 'rgba(13, 14, 18, 0.82)',
-        border: '1px solid rgba(255, 255, 255, 0.13)',
-        boxShadow: '0 12px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08)',
+        gap: isGhost ? 7 : 8,
+        height: isGhost ? 22 : 25,
+        padding: isGhost ? '0 9px' : '0 11px',
+        borderRadius: isGhost ? 6 : 8,
+        background: isGhost ? 'rgba(8, 9, 12, 0.36)' : 'rgba(10, 11, 14, 0.84)',
+        border: isGhost
+          ? '1px solid rgba(255, 255, 255, 0.06)'
+          : '1px solid rgba(255, 255, 255, 0.1)',
+        boxShadow: isGhost ? 'none' : '0 6px 20px rgba(0, 0, 0, 0.38)',
       }}
     >
-      {metricsContent}
+      {metricsRow}
     </div>
   );
 };

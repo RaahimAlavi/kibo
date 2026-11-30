@@ -149,7 +149,18 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
   const [gameHud, setGameHud] = useState<GameHudConfig>(() => {
     try {
       const raw = localStorage.getItem('kibo_game_hud_config');
-      if (raw) return { ...DEFAULT_GAME_HUD_CONFIG, ...JSON.parse(raw) };
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<GameHudConfig>;
+        const needsV2 = !parsed.hudV2Migrated;
+        return {
+          ...DEFAULT_GAME_HUD_CONFIG,
+          ...parsed,
+          style: parsed.style || 'ghost',
+          layout: needsV2 && (!parsed.layout || parsed.layout === 'notch') ? 'top-right' : (parsed.layout || 'top-right'),
+          showGraph: needsV2 ? false : Boolean(parsed.showGraph),
+          hudV2Migrated: true,
+        };
+      }
     } catch (_) {}
     return DEFAULT_GAME_HUD_CONFIG;
   });
@@ -988,17 +999,35 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
                   <div>
                     <div style={{ fontSize: 13, fontWeight: 600 }}>HUD Position</div>
                     <div style={{ fontSize: 11.5, color: '#8E8E93' }}>
-                      Integrate into the top notch or float cleanly in a screen corner
+                      Top Right keeps competitive FPS scoreboards completely unobstructed
                     </div>
                   </div>
                   {segmentedControl(
                     gameHud.layout,
                     [
-                      { value: 'notch', label: 'Notch' },
-                      { value: 'top-left', label: 'Top Left' },
                       { value: 'top-right', label: 'Top Right' },
+                      { value: 'top-left', label: 'Top Left' },
+                      { value: 'notch', label: 'Notch' },
                     ],
-                    (next) => persistGameHud({ layout: next })
+                    (next) => persistGameHud({ layout: next, hudV2Migrated: true })
+                  )}
+                </div>
+
+                <div style={rowStyle}>
+                  <div>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>HUD Style</div>
+                    <div style={{ fontSize: 11.5, color: '#8E8E93' }}>
+                      Ghost (frameless minimal), Stealth (matte obsidian), or Stack (compact vertical)
+                    </div>
+                  </div>
+                  {segmentedControl(
+                    gameHud.style || 'ghost',
+                    [
+                      { value: 'ghost', label: 'Ghost' },
+                      { value: 'stealth', label: 'Stealth' },
+                      { value: 'stack', label: 'Stack' },
+                    ],
+                    (next) => persistGameHud({ style: next, hudV2Migrated: true })
                   )}
                 </div>
 
