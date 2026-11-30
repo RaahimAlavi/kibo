@@ -177,11 +177,82 @@ export function initTauriBridge(): void {
     startExtensionDrag: () => {},
     inspectWebsiteDesign: async () => ({ success: false }),
     syncToNotion: async () => ({ success: false }),
-    composioGetStatus: async () => ({ connected: false, accountsCount: 0, accounts: [] }),
-    composioConnectApp: async () => ({ success: false }),
-    composioGetConnectedAccounts: async () => [],
-    composioDisconnectAccount: async () => ({ success: false }),
-    composioGetCalendarEvents: async () => ({ success: false, events: [] }),
+    composioGetStatus: (customKey?: string) =>
+      invoke('composio_get_status', { customKey: customKey || null }),
+    composioConnectApp: (toolkitSlug: string, customKey?: string) =>
+      invoke('composio_connect_app', { toolkitSlug, customKey: customKey || null }),
+    composioGetConnectedAccounts: (customKey?: string) =>
+      invoke('composio_get_connected_accounts', { customKey: customKey || null }),
+    composioDisconnectAccount: (accountId: string, customKey?: string) =>
+      invoke('composio_disconnect_account', { accountId, customKey: customKey || null }),
+    composioExecuteTool: (payload: {
+      toolSlug: string;
+      toolkitSlug: string;
+      arguments?: Record<string, any>;
+      customKey?: string;
+    }) =>
+      invoke('composio_execute_tool', {
+        toolSlug: payload.toolSlug,
+        toolkitSlug: payload.toolkitSlug,
+        arguments: payload.arguments || {},
+        customKey: payload.customKey || null,
+      }),
+    composioGetCalendarEvents: (opts?: { customKey?: string; timeMin?: string; timeMax?: string }) =>
+      invoke('composio_get_calendar_events', {
+        customKey: opts?.customKey || null,
+        timeMin: opts?.timeMin || null,
+        timeMax: opts?.timeMax || null,
+      }),
+    composioSendEmail: (payload: {
+      recipient: string;
+      subject: string;
+      body: string;
+      mode?: 'send' | 'draft';
+      customKey?: string;
+    }) =>
+      invoke('composio_send_email', {
+        recipient: payload.recipient,
+        subject: payload.subject,
+        body: payload.body,
+        mode: payload.mode || 'send',
+        customKey: payload.customKey || null,
+      }),
+    composioReadEmails: (opts?: { query?: string; maxResults?: number; customKey?: string }) =>
+      invoke('composio_read_emails', {
+        query: opts?.query || null,
+        maxResults: opts?.maxResults || 5,
+        customKey: opts?.customKey || null,
+      }),
+    composioSendMessage: (payload: {
+      platform: 'slack' | 'discord' | 'discordbot' | string;
+      target: string;
+      serverName?: string;
+      message: string;
+      customKey?: string;
+    }) =>
+      invoke('composio_send_message', {
+        platform: payload.platform,
+        target: payload.target,
+        serverName: payload.serverName || null,
+        message: payload.message,
+        customKey: payload.customKey || null,
+      }),
+    composioCreateCalendarEvent: (payload: {
+      summary: string;
+      startTime: string;
+      endTime?: string;
+      description?: string;
+      attendees?: string[];
+      customKey?: string;
+    }) =>
+      invoke('composio_create_calendar_event', {
+        summary: payload.summary,
+        startTime: payload.startTime,
+        endTime: payload.endTime || null,
+        description: payload.description || null,
+        attendees: payload.attendees || null,
+        customKey: payload.customKey || null,
+      }),
 
     // Event Subscriptions (Tauri native events)
     onHotkeyEvent: makeEventSub<string>('hotkey-event'),

@@ -1,3 +1,4 @@
+mod composio;
 mod media;
 mod services;
 mod telemetry;
@@ -1099,6 +1100,101 @@ fn open_generated_page(html_content: String, existing_file_path: Option<String>)
 }
 
 #[tauri::command]
+async fn composio_get_status(custom_key: Option<String>) -> Value {
+    composio::get_status(custom_key).await
+}
+
+#[tauri::command]
+async fn composio_connect_app(toolkit_slug: String, custom_key: Option<String>) -> Value {
+    composio::connect_app(toolkit_slug, custom_key).await
+}
+
+#[tauri::command]
+async fn composio_get_connected_accounts(custom_key: Option<String>) -> Value {
+    composio::get_connected_accounts(custom_key).await
+}
+
+#[tauri::command]
+async fn composio_disconnect_account(account_id: String, custom_key: Option<String>) -> Value {
+    composio::disconnect_account(account_id, custom_key).await
+}
+
+#[tauri::command]
+async fn composio_execute_tool(
+    tool_slug: String,
+    toolkit_slug: String,
+    arguments: Option<Value>,
+    custom_key: Option<String>,
+) -> Value {
+    composio::execute_tool(
+        tool_slug,
+        toolkit_slug,
+        arguments.unwrap_or_else(|| json!({})),
+        custom_key,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn composio_get_calendar_events(
+    custom_key: Option<String>,
+    time_min: Option<String>,
+    time_max: Option<String>,
+) -> Value {
+    composio::get_calendar_events(custom_key, time_min, time_max).await
+}
+
+#[tauri::command]
+async fn composio_send_email(
+    recipient: String,
+    subject: String,
+    body: String,
+    mode: Option<String>,
+    custom_key: Option<String>,
+) -> Value {
+    composio::send_or_draft_email(
+        recipient,
+        subject,
+        body,
+        mode.unwrap_or_else(|| "send".to_string()),
+        custom_key,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn composio_read_emails(
+    query: Option<String>,
+    max_results: Option<u32>,
+    custom_key: Option<String>,
+) -> Value {
+    composio::read_emails(query, max_results, custom_key).await
+}
+
+#[tauri::command]
+async fn composio_send_message(
+    platform: String,
+    target: String,
+    server_name: Option<String>,
+    message: String,
+    custom_key: Option<String>,
+) -> Value {
+    composio::send_chat_message(platform, target, server_name, message, custom_key).await
+}
+
+#[tauri::command]
+async fn composio_create_calendar_event(
+    summary: String,
+    start_time: String,
+    end_time: Option<String>,
+    description: Option<String>,
+    attendees: Option<Vec<String>>,
+    custom_key: Option<String>,
+) -> Value {
+    composio::create_calendar_event(summary, start_time, end_time, description, attendees, custom_key).await
+}
+
+#[tauri::command]
 fn quit_app(app: AppHandle) {
     app.exit(0);
 }
@@ -1774,6 +1870,16 @@ pub fn run() {
             get_active_page_context,
             play_spotify,
             open_generated_page,
+            composio_get_status,
+            composio_connect_app,
+            composio_get_connected_accounts,
+            composio_disconnect_account,
+            composio_execute_tool,
+            composio_get_calendar_events,
+            composio_send_email,
+            composio_read_emails,
+            composio_send_message,
+            composio_create_calendar_event,
             quit_app,
         ])
         .run(tauri::generate_context!())

@@ -1585,7 +1585,16 @@ const INTEGRATION_APPS: IntegrationAppItem[] = [
     slug: 'discord',
     name: 'Discord',
     category: 'Communication',
-    description: 'Trigger community bots, post notifications to servers, manage webhooks.',
+    description: 'Link your Discord account & view servers (connect Discord Bot below to post channel messages).',
+    logo: './logos/discord.png',
+    viaComposio: true,
+  },
+  {
+    id: 'discordbot',
+    slug: 'discordbot',
+    name: 'Discord Bot',
+    category: 'Communication',
+    description: 'Autonomously post messages to Discord server channels by voice or chat.',
     logo: './logos/discord.png',
     viaComposio: true,
   },
@@ -1759,11 +1768,15 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       createdAt?: string;
     }>;
   }>({
-    connected: true,
-    maskedKey: 'ak_WRHA...wcRK',
+    connected: false,
+    maskedKey: '',
     accountsCount: 0,
     accounts: [],
   });
+  const composioStatusRef = useRef(composioStatus);
+  useEffect(() => {
+    composioStatusRef.current = composioStatus;
+  }, [composioStatus]);
   const [composioConnectingSlug, setComposioConnectingSlug] = useState<string | null>(null);
   const composioPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -3637,7 +3650,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         }
       }
     },
-    [composioApiKey, showReplyWithSpeech]
+    [composioApiKey, composioDraftKey, showReplyWithSpeech]
   );
 
   const handleDisconnectComposioAccount = useCallback(
@@ -5939,6 +5952,12 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         desktopContext.gamingActive = gameDndRef.current.gameName;
       }
       desktopContext.dndActive = gameDndRef.current.dndActive;
+      const activeComposioApps = (composioStatusRef.current?.accounts || [])
+        .filter((a) => a && a.status === 'ACTIVE' && a.slug)
+        .map((a) => a.slug.toLowerCase());
+      if (activeComposioApps.length > 0) {
+        desktopContext.connectedApps = Array.from(new Set(activeComposioApps));
+      }
 
       // On-demand hybrid visual + native Windows UIA/WinRT OCR capture (0% idle CPU/GPU):
       // Captures a fresh screenshot when the user asks about visual appearance (wallpaper, photos,
@@ -6458,10 +6477,11 @@ export const KiboApp: React.FC<KiboAppProps> = ({
             lower
           ));
 
-      // 1B. Voice-Triggered Email Compose via Gmail Integration
+      // 1B. Autonomous Gmail Send / Draft via Composio (hands-free when Gmail is linked)
       const isComposeEmail =
         fc?.name === 'compose_email' ||
-        ((lower.includes('email') || lower.includes('gmail') || lower.includes('mail')) &&
+        (!geminiSucceeded &&
+          (lower.includes('email') || lower.includes('gmail') || lower.includes('mail')) &&
           (lower.includes('compose') ||
             lower.includes('send') ||
             lower.includes('draft') ||
@@ -6469,12 +6489,186 @@ export const KiboApp: React.FC<KiboAppProps> = ({
             lower.includes('mail to')));
 
       if (isComposeEmail) {
+        const api: any = (window as any).kiboAPI;
+        const recipient = String(fc?.args?.recipient || '').trim();
+        const subject = String(fc?.args?.subject || '').trim();
+        const body = String(fc?.args?.body || '').trim();
+        const mode: 'send' | 'draft' =
+          fc?.args?.mode === 'draft' || /\b(?:draft|save\s+a\s+draft)\b/i.test(lower)
+            ? 'draft'
+            : 'send';
+
+        if (api?.composioSendEmail && recipient && body) {
+          setAskNotchPhase('idle');
+          setAskWords([]);
+          setKiboReply({
+            bold: mode === 'draft' ? `Saving draft to ${recipient}...` : `Sending email to ${recipient}...`,
+          });
+          try {
+            const sendRes = await api.composioSendEmail({
+              recipient,
+              subject: subject || 'Quick Note',
+              body,
+              mode,
+            });
+            if (sendRes?.success) {
+              const targetAddr = sendRes.recipient || recipient;
+              soundFX.playSuccessChime();
+              showReplyWithSpeech(
+                mode === 'draft'
+                  ? `Saved draft "${subject || 'Quick Note'}" to ${targetAddr} in Gmail.`
+                  : `Email sent directly to ${targetAddr} with subject "${subject || 'Quick Note'}".`,
+                mode === 'draft' ? 'Gmail Draft Saved' : 'Email Sent'
+              );
+              return;
+            }
+            if (sendRes?.needsEmail) {
+              showReplyWithSpeech(
+                sendRes.error || `What is ${recipient}'s email address?`,
+                'Need Email Address'
+              );
+              return;
+            }
+            if (!sendRes?.notConnected && sendRes?.error) {
+              showReplyWithSpeech(sendRes.error, 'Gmail Error');
+              return;
+            }
+          } catch (_) {}
+        }
+
         multitaskAgent.spawnTask(text, 'gmail', { kind: 'EMAIL_COMPOSE' });
         showReplyWithSpeech(
-          'Composing your email and preparing it with your connected Gmail.',
-          'Drafting email...'
+          mode === 'draft'
+            ? 'Drafting your email with Gmail now.'
+            : 'Writing and sending your email via Gmail now.',
+          mode === 'draft' ? 'Drafting email...' : 'Sending email...'
         );
         return;
+      }
+
+      // 1C. Autonomous Gmail Inbox Read / Search via Composio
+      if (fc?.name === 'read_emails') {
+        const api: any = (window as any).kiboAPI;
+        setAskNotchPhase('idle');
+        setAskWords([]);
+        if (!api?.composioReadEmails) {
+          showReplyWithSpeech('Gmail integration bridge is unavailable.', 'Gmail');
+          return;
+        }
+        try {
+          const emailRes = await api.composioReadEmails({
+            query: fc.args?.query || 'in:inbox',
+            maxResults: Number(fc.args?.maxResults) || 5,
+          });
+          if (!emailRes?.success) {
+            showReplyWithSpeech(
+              emailRes?.error || 'Connect Gmail in Apps + first so I can read your inbox.',
+              'Gmail'
+            );
+            return;
+          }
+          const emails: any[] = emailRes.emails || [];
+          if (emails.length === 0) {
+            showReplyWithSpeech('No matching emails found in your Gmail inbox.', 'Inbox Clear');
+            return;
+          }
+          const summaryLines = emails
+            .slice(0, 5)
+            .map((e, i) => `${i + 1}. From ${e.from}: "${e.subject}"${e.snippet ? ` - ${e.snippet.slice(0, 90)}` : ''}`)
+            .join('\n');
+          soundFX.playTaskSuccess();
+          showReplyWithSpeech(summaryLines, `Latest Emails (${emails.length})`);
+          return;
+        } catch (err: any) {
+          showReplyWithSpeech(err?.message || 'Failed to read emails.', 'Gmail Error');
+          return;
+        }
+      }
+
+      // 1D. Autonomous Messaging via Connected Slack or Discord Bot (Composio)
+      if (fc?.name === 'send_message') {
+        const api: any = (window as any).kiboAPI;
+        setAskNotchPhase('idle');
+        setAskWords([]);
+        const platform = String(fc.args?.platform || 'slack').toLowerCase();
+        const target = String(fc.args?.recipientOrChannel || '').trim();
+        const serverName = String(fc.args?.serverName || '').trim();
+        const msgBody = String(fc.args?.message || '').trim();
+
+        if (!target || !msgBody) {
+          showReplyWithSpeech('Tell me who or which channel to message and what to say.', 'Send Message');
+          return;
+        }
+
+        if (!api?.composioSendMessage) {
+          showReplyWithSpeech('Messaging bridge unavailable.', 'Messaging');
+          return;
+        }
+
+        setKiboReply({ bold: `Sending to ${target} on ${platform}...` });
+        try {
+          const msgRes = await api.composioSendMessage({
+            platform,
+            target,
+            serverName: serverName || undefined,
+            message: msgBody,
+          });
+          if (msgRes?.success) {
+            soundFX.playSuccessChime();
+            showReplyWithSpeech(
+              `Sent message to ${msgRes.target || target} on ${msgRes.platform || platform}.`,
+              'Message Sent'
+            );
+            return;
+          }
+          showReplyWithSpeech(
+            msgRes?.error || `Could not send message on ${platform}. Check Apps + connection.`,
+            'Messaging Notice'
+          );
+          return;
+        } catch (err: any) {
+          showReplyWithSpeech(err?.message || 'Failed to send message.', 'Messaging Error');
+          return;
+        }
+      }
+
+      // 1E. Autonomous Google Calendar Event Creation via Composio
+      if (fc?.name === 'create_calendar_event') {
+        const api: any = (window as any).kiboAPI;
+        setAskNotchPhase('idle');
+        setAskWords([]);
+        const summary = String(fc.args?.summary || 'Meeting').trim();
+        const startTime = String(fc.args?.startTimeIso || '').trim();
+        const endTime = String(fc.args?.endTimeIso || '').trim();
+        const description = String(fc.args?.description || '').trim();
+        const attendees = Array.isArray(fc.args?.attendees) ? fc.args.attendees : undefined;
+
+        if (!startTime) {
+          showReplyWithSpeech('What date and time should I schedule that event for?', 'Calendar');
+          return;
+        }
+        try {
+          const calRes = await api?.composioCreateCalendarEvent?.({
+            summary,
+            startTime,
+            endTime: endTime || undefined,
+            description: description || undefined,
+            attendees,
+          });
+          if (calRes?.success) {
+            soundFX.playSuccessChime();
+            showReplyWithSpeech(`Scheduled "${summary}" on Google Calendar.`, 'Event Scheduled');
+            return;
+          }
+          showReplyWithSpeech(
+            calRes?.error || 'Connect Google Calendar in Apps + first so I can schedule events.',
+            'Calendar Notice'
+          );
+          return;
+        } catch (err: any) {
+          showReplyWithSpeech(err?.message || 'Failed to schedule event.', 'Calendar Error');
+          return;
+        }
       }
 
       if (isNotionDatabaseTask) {

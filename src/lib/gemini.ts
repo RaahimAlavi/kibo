@@ -15,6 +15,9 @@ export interface GeminiFunctionCall {
     | 'computer_action'
     | 'build_website'
     | 'compose_email'
+    | 'read_emails'
+    | 'send_message'
+    | 'create_calendar_event'
     | 'convert_file'
     | 'start_focus_timer'
     | 'remember_user_fact';
@@ -40,6 +43,7 @@ export interface DesktopContextSnapshot {
   clipboardPreview?: string;
   screenText?: string;
   visibleUiElements?: string;
+  connectedApps?: string[];
   gamingActive?: string;
   dndActive?: boolean;
 }
@@ -266,23 +270,104 @@ export const GEMINI_TOOLS = [
       },
       {
         name: 'compose_email',
-        description: 'Compose, draft, write, or send an email using the connected Gmail account or Composio integration. Use whenever the user asks to compose, send, write, or draft an email.',
+        description: 'Send or draft an email directly using the user connected Gmail account via Composio (no manual Send click needed when Gmail is connected). Use mode="send" whenever the user asks to email/send an email to someone; use mode="draft" ONLY when the user explicitly asks to draft/save a draft.',
         parameters: {
           type: 'OBJECT',
           properties: {
             recipient: {
               type: 'STRING',
-              description: 'Target email address or name to receive the message',
+              description: 'Target email address (e.g. "ali@gmail.com") OR person name (e.g. "Ali" - Kibo can look up their email from Gmail history)',
             },
             subject: {
               type: 'STRING',
-              description: 'Subject line of the email',
+              description: 'Clear, concise subject line for the email',
             },
             body: {
               type: 'STRING',
-              description: 'Content, message, or notes to include in the email draft or message',
+              description: 'Complete, ready-to-send email body text written naturally in the user voice',
+            },
+            mode: {
+              type: 'STRING',
+              enum: ['send', 'draft'],
+              description: 'Use "send" to send immediately without manual click, or "draft" only when user explicitly asked for a draft',
             },
           },
+          required: ['recipient', 'subject', 'body'],
+        },
+      },
+      {
+        name: 'read_emails',
+        description: 'Check, read, or search the user Gmail inbox via Composio (e.g. "check my latest emails", "did Sarah email me?", "summarize unread emails").',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            query: {
+              type: 'STRING',
+              description: 'Optional Gmail search query (e.g. "is:unread", "from:Sarah", "invoice", or "in:inbox")',
+            },
+            maxResults: {
+              type: 'NUMBER',
+              description: 'Number of emails to fetch (1-10, default 5)',
+            },
+          },
+        },
+      },
+      {
+        name: 'send_message',
+        description: 'Send a direct message or channel message autonomously via connected Slack or Discord Bot (e.g. "send a message to #general on Slack saying deploy is live", "DM Ali on Slack saying I am 5 mins late", "post in #announcements on MyServer in Discord saying raid starts at 9").',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            platform: {
+              type: 'STRING',
+              enum: ['slack', 'discord'],
+              description: 'Messaging platform ("slack" or "discord")',
+            },
+            recipientOrChannel: {
+              type: 'STRING',
+              description: 'Channel name (e.g. "general", "#announcements") or person/username for Slack DM',
+            },
+            serverName: {
+              type: 'STRING',
+              description: 'Optional Discord server/guild name when sending to a Discord channel',
+            },
+            message: {
+              type: 'STRING',
+              description: 'Exact message text to send',
+            },
+          },
+          required: ['platform', 'recipientOrChannel', 'message'],
+        },
+      },
+      {
+        name: 'create_calendar_event',
+        description: 'Create and schedule a real event on the user connected Google Calendar via Composio (e.g. "schedule a call with Ali tomorrow at 3pm").',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            summary: {
+              type: 'STRING',
+              description: 'Title of the event',
+            },
+            startTimeIso: {
+              type: 'STRING',
+              description: 'ISO 8601 start date-time (e.g. "2026-12-01T15:00:00+05:00") inferred from Local Time in LIVE DESKTOP CONTEXT',
+            },
+            endTimeIso: {
+              type: 'STRING',
+              description: 'ISO 8601 end date-time (default 30-60 mins after start)',
+            },
+            description: {
+              type: 'STRING',
+              description: 'Optional event notes or agenda',
+            },
+            attendees: {
+              type: 'ARRAY',
+              items: { type: 'STRING' },
+              description: 'Optional list of attendee email addresses',
+            },
+          },
+          required: ['summary', 'startTimeIso'],
         },
       },
       {
@@ -597,7 +682,10 @@ TOOL ROUTING PRECISION (POSITIVE & NEGATIVE EXAMPLES):
 - "search on YouTube about GTA 6" / "find RTX 5060 reviews on Reddit" -> search_web with ONLY clean topic query (e.g. "GTA 6"). NEVER call find_and_point for websites, and NEVER call search_web just because the user mentioned "YouTube" or "search" in a normal question.
 - "take a note: finish slides" / "save this link to my notes" -> manage_notes(action="add").
 - "fix the grammar in my clipboard and copy it" -> rewrite the clipboard text from LIVE DESKTOP CONTEXT and call clipboard_action(action="copy", text=...).
-- "compose/draft/send an email" -> compose_email (NEVER open_application for emails).
+- "email Ali about pushing the meeting to 4pm" / "send an email to bob@co.com saying thanks" -> compose_email(mode="send", recipient=..., subject=..., body=...) - ALWAYS write a complete ready-to-send subject & body (NEVER open_application for emails). Use mode="draft" ONLY if the user explicitly says "draft".
+- "check my emails" / "any unread emails from Sarah?" -> read_emails.
+- "send a message to #general on Slack saying..." / "DM Ali on Slack..." / "post in #general on MyServer in Discord saying..." -> send_message.
+- "schedule a meeting tomorrow at 3pm" -> create_calendar_event (compute exact ISO datetime from Local Time).
 - "convert <file> to <format>" -> convert_file.
 - "start a timer / stopwatch" -> start_focus_timer.
 - "click / type on screen" -> computer_action.
@@ -909,6 +997,9 @@ function formatDesktopContextBlock(ctx?: DesktopContextSnapshot): string {
   if (ctx.timerStatus) lines.push(`Focus Timer: ${ctx.timerStatus}`);
   if (ctx.stickyNotesSummary) lines.push(`Sticky Notes: ${ctx.stickyNotesSummary}`);
   if (ctx.todosSummary) lines.push(`Tasks: ${ctx.todosSummary}`);
+  if (ctx.connectedApps && ctx.connectedApps.length > 0) {
+    lines.push(`Connected Composio Apps (Autonomous Read/Write Ready): ${ctx.connectedApps.join(', ')}`);
+  }
   if (ctx.gamingActive) lines.push(`Active Game: ${ctx.gamingActive}${ctx.dndActive ? ' (Auto-DND ON)' : ''}`);
   else if (ctx.dndActive) lines.push(`Do Not Disturb: ON`);
   if (ctx.clipboardPreview) {

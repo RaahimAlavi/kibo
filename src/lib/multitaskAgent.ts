@@ -739,37 +739,83 @@ Return ONLY valid JSON in this exact format:
       }
 
       // ======================================================================
-      // WORKFLOW 1B: GMAIL / COMPOSIO EMAIL DRAFT & COMPOSE WORKFLOW
+      // WORKFLOW 1B: GMAIL / COMPOSIO AUTONOMOUS SEND OR DRAFT WORKFLOW
       // ======================================================================
       if (task.kind === 'EMAIL_COMPOSE') {
+        const isExplicitDraft = /\b(?:draft|save\s+a\s+draft|compose\s+a\s+draft)\b/i.test(task.prompt);
         this.updateTask(task.id, {
           status: 'RUNNING',
           progress: 30,
-          stepText: 'Drafting email with connected Gmail account...',
+          stepText: isExplicitDraft ? 'Drafting email with Gmail...' : 'Writing & sending email via connected Gmail...',
         });
 
         const promptForDraft = `You are Kibo's Gmail assistant. The user requested: "${task.prompt}".
-Generate a clean, professional email draft.
-Output in JSON format with "subject", "recipient", and "body" keys. No markdown backticks.`;
+Generate a clean, natural, ready-to-send email.
+Output ONLY valid JSON with keys: "recipient" (email address or person name), "subject", and "body". No markdown backticks.`;
 
-        let draftSubject = 'Update from Kibo';
+        let draftSubject = 'Quick Update';
         let draftRecipient = '';
         let draftBody = task.prompt;
 
         try {
           const res = await queryGemini(promptForDraft, apiKey);
-          const raw = res.text || '';
-          const cleanJson = raw.replace(/^```json|^```|```$/gi, '').trim();
-          const parsed = JSON.parse(cleanJson);
+          const raw = res.text || res.speech || '';
+          const jsonMatch = raw.match(/\{[\s\S]*\}/);
+          const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : raw.replace(/^```json|^```|```$/gi, '').trim());
           if (parsed.subject) draftSubject = parsed.subject;
           if (parsed.recipient) draftRecipient = parsed.recipient;
           if (parsed.body) draftBody = parsed.body;
         } catch (_) {}
 
+        // 1. Try autonomous send/draft via Composio Gmail first (zero clicking Send!)
+        if (api?.composioSendEmail && draftRecipient) {
+          this.updateTask(task.id, {
+            status: 'RUNNING',
+            progress: 72,
+            stepText: isExplicitDraft
+              ? `Saving draft to ${draftRecipient} in Gmail...`
+              : `Sending email directly to ${draftRecipient}...`,
+          });
+
+          const sendRes = await api.composioSendEmail({
+            recipient: draftRecipient,
+            subject: draftSubject,
+            body: draftBody,
+            mode: isExplicitDraft ? 'draft' : 'send',
+          });
+
+          if (sendRes?.success) {
+            this.stopSmoothProgress(task.id);
+            const finalTarget = sendRes.recipient || draftRecipient;
+            this.updateTask(task.id, {
+              status: 'COMPLETED',
+              progress: 100,
+              stepText: isExplicitDraft ? 'Saved to Gmail Drafts' : 'Email sent via Gmail',
+              resultText: isExplicitDraft
+                ? `Saved draft "${draftSubject}" to ${finalTarget} in Gmail.`
+                : `Sent "${draftSubject}" directly to ${finalTarget}.`,
+            });
+            soundFX.playSuccessChime();
+            return;
+          }
+
+          if (sendRes?.needsEmail) {
+            this.stopSmoothProgress(task.id);
+            this.updateTask(task.id, {
+              status: 'FAILED',
+              progress: 100,
+              stepText: 'Need recipient email',
+              resultText: sendRes.error || `Could not find email address for ${draftRecipient}.`,
+            });
+            return;
+          }
+        }
+
+        // 2. Fallback when Gmail is not linked via Composio yet: open Gmail web compose
         this.updateTask(task.id, {
           status: 'RUNNING',
-          progress: 75,
-          stepText: 'Preparing email in Gmail...',
+          progress: 80,
+          stepText: 'Opening Gmail compose fallback...',
         });
 
         try {
@@ -783,7 +829,7 @@ Output in JSON format with "subject", "recipient", and "body" keys. No markdown 
           status: 'COMPLETED',
           progress: 100,
           stepText: 'Email prepared in Gmail',
-          resultText: `Drafted "${draftSubject}"${draftRecipient ? ` to ${draftRecipient}` : ''} and opened in Gmail.`,
+          resultText: `Drafted "${draftSubject}"${draftRecipient ? ` to ${draftRecipient}` : ''} and opened in Gmail (connect Gmail in Apps + for hands-free sending).`,
         });
         soundFX.playSuccessChime();
         return;
