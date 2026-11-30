@@ -55,15 +55,15 @@ export interface GameTelemetryData {
 }
 
 export function estimateGameHudNotchWidth(cfg: GameHudConfig, dndActive = false): number {
-  let w = dndActive ? 54 : 26;
-  if (cfg.showFps) w += 84;
-  if (cfg.showGpu) w += 96;
-  if (cfg.showVram) w += 64;
-  if (cfg.showCpu) w += 58;
-  if (cfg.showRam) w += 64;
-  if (cfg.showPing) w += 52;
-  if (cfg.showGraph) w += 54;
-  return Math.max(190, Math.min(580, w));
+  let w = dndActive ? 62 : 30;
+  if (cfg.showFps) w += 96;
+  if (cfg.showGpu) w += 114;
+  if (cfg.showVram) w += 72;
+  if (cfg.showCpu) w += 66;
+  if (cfg.showRam) w += 74;
+  if (cfg.showPing) w += 60;
+  if (cfg.showGraph) w += 56;
+  return Math.max(220, Math.min(640, w));
 }
 
 interface KiboGameStatsHudProps {
@@ -127,9 +127,9 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
   const monoNum: React.CSSProperties = {
     fontFamily: "var(--kibo-font-mono, 'JetBrains Mono', monospace)",
     fontVariantNumeric: 'tabular-nums',
-    fontWeight: 600,
-    fontSize: 10.5,
-    color: 'rgba(250, 250, 250, 0.92)',
+    fontWeight: 700,
+    fontSize: 12.5,
+    color: 'rgba(250, 250, 250, 0.96)',
     letterSpacing: '-0.02em',
     textShadow,
     lineHeight: 1,
@@ -137,10 +137,10 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
 
   const labelStyle: React.CSSProperties = {
     fontFamily: "var(--kibo-font-mono, 'JetBrains Mono', monospace)",
-    fontSize: 8.5,
+    fontSize: 10,
     fontWeight: 600,
-    color: 'rgba(244, 244, 245, 0.46)',
-    letterSpacing: '0.05em',
+    color: 'rgba(244, 244, 245, 0.56)',
+    letterSpacing: '0.04em',
     textTransform: 'uppercase',
     textShadow,
     lineHeight: 1,
@@ -149,10 +149,10 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
   const dotSep = (
     <span
       style={{
-        width: isGhost ? 2 : 1,
-        height: isGhost ? 2 : 10,
+        width: isGhost ? 2.5 : 1,
+        height: isGhost ? 2.5 : 12,
         borderRadius: isGhost ? '50%' : 1,
-        background: isGhost ? 'rgba(255, 255, 255, 0.24)' : 'rgba(255, 255, 255, 0.1)',
+        background: isGhost ? 'rgba(255, 255, 255, 0.28)' : 'rgba(255, 255, 255, 0.12)',
         flexShrink: 0,
       }}
     />
@@ -166,7 +166,7 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
       rows.push({
         label: 'FPS',
         value: (
-          <span style={{ ...monoNum, color: '#FFFFFF', fontWeight: 700, fontSize: 11.5 }}>
+          <span style={{ ...monoNum, color: '#FFFFFF', fontWeight: 800, fontSize: 14 }}>
             {stats.fps > 0 ? stats.fps : '--'}
           </span>
         ),
@@ -176,10 +176,10 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
       rows.push({
         label: 'GPU',
         value: (
-          <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: 4 }}>
+          <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: 5 }}>
             <span style={monoNum}>{stats.gpuPercent}%</span>
             {stats.gpuTempC != null && (
-              <span style={{ ...monoNum, fontSize: 9.5, color: tempColor }}>{stats.gpuTempC}°</span>
+              <span style={{ ...monoNum, fontSize: 11.5, color: tempColor }}>{stats.gpuTempC}°</span>
             )}
           </span>
         ),
@@ -217,13 +217,13 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
           userSelect: 'none',
           display: 'flex',
           flexDirection: 'column',
-          gap: 3,
-          minWidth: 104,
-          padding: '6px 9px',
-          borderRadius: 8,
-          background: 'rgba(8, 9, 12, 0.54)',
-          border: '1px solid rgba(255, 255, 255, 0.07)',
-          boxShadow: '0 6px 20px rgba(0, 0, 0, 0.32)',
+          gap: 5,
+          minWidth: 126,
+          padding: '8px 11px',
+          borderRadius: 9,
+          background: 'rgba(8, 9, 12, 0.58)',
+          border: '1px solid rgba(255, 255, 255, 0.08)',
+          boxShadow: '0 6px 20px rgba(0, 0, 0, 0.34)',
         }}
       >
         {rows.map((r) => (
@@ -233,7 +233,7 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
               display: 'flex',
               alignItems: 'baseline',
               justifyContent: 'space-between',
-              gap: 10,
+              gap: 12,
             }}
           >
             <span style={labelStyle}>{r.label}</span>
@@ -244,21 +244,21 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
           <div
             style={{
               marginTop: 1,
-              paddingTop: 3,
-              borderTop: '1px solid rgba(255, 255, 255, 0.07)',
+              paddingTop: 4,
+              borderTop: '1px solid rgba(255, 255, 255, 0.08)',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
             }}
           >
-            <span style={{ ...labelStyle, color: 'rgba(251, 191, 36, 0.78)' }}>DND</span>
+            <span style={{ ...labelStyle, color: 'rgba(251, 191, 36, 0.85)' }}>DND</span>
             <span
               style={{
-                width: 5,
-                height: 5,
+                width: 6,
+                height: 6,
                 borderRadius: '50%',
                 background: '#FBBF24',
-                opacity: 0.85,
+                opacity: 0.9,
               }}
             />
           </div>
@@ -272,8 +272,8 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
 
   if (config.showFps) {
     items.push(
-      <div key="fps" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
-        <span style={{ ...monoNum, color: '#FFFFFF', fontSize: 11.5, fontWeight: 700 }}>
+      <div key="fps" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 4, flexShrink: 0 }}>
+        <span style={{ ...monoNum, color: '#FFFFFF', fontSize: 14, fontWeight: 800 }}>
           {stats.fps > 0 ? stats.fps : '--'}
         </span>
         <span style={labelStyle}>FPS</span>
@@ -283,11 +283,11 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
 
   if (config.showGpu) {
     items.push(
-      <div key="gpu" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
+      <div key="gpu" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 4, flexShrink: 0 }}>
         <span style={labelStyle}>GPU</span>
         <span style={monoNum}>{stats.gpuPercent}%</span>
         {stats.gpuTempC != null && (
-          <span style={{ ...monoNum, fontSize: 9.5, color: tempColor }}>{stats.gpuTempC}°</span>
+          <span style={{ ...monoNum, fontSize: 11.5, color: tempColor }}>{stats.gpuTempC}°</span>
         )}
       </div>
     );
@@ -295,7 +295,7 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
 
   if (config.showVram) {
     items.push(
-      <div key="vram" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
+      <div key="vram" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 4, flexShrink: 0 }}>
         <span style={labelStyle}>VRM</span>
         <span style={monoNum}>{stats.vramUsedGb}G</span>
       </div>
@@ -304,7 +304,7 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
 
   if (config.showCpu) {
     items.push(
-      <div key="cpu" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
+      <div key="cpu" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 4, flexShrink: 0 }}>
         <span style={labelStyle}>CPU</span>
         <span style={monoNum}>{stats.cpuPercent}%</span>
       </div>
@@ -313,7 +313,7 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
 
   if (config.showRam) {
     items.push(
-      <div key="ram" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
+      <div key="ram" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 4, flexShrink: 0 }}>
         <span style={labelStyle}>RAM</span>
         <span style={monoNum}>{stats.ramUsedGb}G</span>
       </div>
@@ -322,7 +322,7 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
 
   if (config.showPing) {
     items.push(
-      <div key="ping" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 2, flexShrink: 0 }}>
+      <div key="ping" style={{ display: 'inline-flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
         <span style={{ ...monoNum, color: pingColor }}>
           {stats.pingMs != null ? `${stats.pingMs}` : '--'}
         </span>
@@ -412,23 +412,23 @@ export const KiboGameStatsHud: React.FC<KiboGameStatsHudProps> = ({
     <div
       style={{
         position: 'fixed',
-        top: 8,
-        left: isRight ? undefined : 12,
-        right: isRight ? 12 : undefined,
+        top: 10,
+        left: isRight ? undefined : 14,
+        right: isRight ? 14 : undefined,
         zIndex: 45,
         pointerEvents: 'none',
         userSelect: 'none',
         display: 'inline-flex',
         alignItems: 'center',
-        gap: isGhost ? 7 : 8,
-        height: isGhost ? 22 : 25,
-        padding: isGhost ? '0 9px' : '0 11px',
-        borderRadius: isGhost ? 6 : 8,
-        background: isGhost ? 'rgba(8, 9, 12, 0.36)' : 'rgba(10, 11, 14, 0.84)',
+        gap: isGhost ? 9 : 10,
+        height: isGhost ? 28 : 30,
+        padding: isGhost ? '0 12px' : '0 13px',
+        borderRadius: isGhost ? 8 : 9,
+        background: isGhost ? 'rgba(8, 9, 12, 0.42)' : 'rgba(10, 11, 14, 0.86)',
         border: isGhost
-          ? '1px solid rgba(255, 255, 255, 0.06)'
-          : '1px solid rgba(255, 255, 255, 0.1)',
-        boxShadow: isGhost ? 'none' : '0 6px 20px rgba(0, 0, 0, 0.38)',
+          ? '1px solid rgba(255, 255, 255, 0.08)'
+          : '1px solid rgba(255, 255, 255, 0.11)',
+        boxShadow: isGhost ? '0 4px 16px rgba(0, 0, 0, 0.24)' : '0 6px 20px rgba(0, 0, 0, 0.4)',
       }}
     >
       {metricsRow}

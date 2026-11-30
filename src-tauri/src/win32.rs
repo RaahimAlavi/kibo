@@ -139,39 +139,62 @@ fn now_epoch_ms() -> u64 {
 }
 
 unsafe fn primary_display_is_igpu() -> bool {
-    let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-        return false;
+    // Use Win32 GDI EnumDisplayDevicesW (NEVER virtualized by DirectX UserGpuPreferences!)
+    // so a stale GpuPreference=1; entry can NEVER trick Kibo into thinking a dGPU desktop is an iGPU.
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
+        DISPLAY_DEVICE_PRIMARY_DEVICE,
     };
-    let mut fallback_is_igpu: Option<bool> = None;
-    for adapter_idx in 0..8 {
-        let Ok(adapter1) = factory.EnumAdapters1(adapter_idx) else {
+
+    let mut primary_str: Option<String> = None;
+    let mut fallback_str: Option<String> = None;
+
+    for idx in 0..16u32 {
+        let mut dd = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if !EnumDisplayDevicesW(PCWSTR::null(), idx, &mut dd, 0).as_bool() {
             break;
-        };
-        let Ok(adesc) = adapter1.GetDesc1() else {
+        }
+        if (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0 {
             continue;
-        };
-        // NVIDIA (0x10DE) or any adapter with >= 2 GiB dedicated VRAM is a discrete GPU
-        let is_igpu = adesc.VendorId != 0x10DE && adesc.DedicatedVideoMemory < (2 * 1024 * 1024 * 1024);
-        for out_idx in 0..8 {
-            let Ok(output) = adapter1.EnumOutputs(out_idx) else {
-                break;
-            };
-            let Ok(odesc) = output.GetDesc() else {
-                continue;
-            };
-            if !odesc.AttachedToDesktop.as_bool() {
-                continue;
-            }
-            let r = odesc.DesktopCoordinates;
-            if 0 >= r.left && 0 < r.right && 0 >= r.top && 0 < r.bottom {
-                return is_igpu;
-            }
-            if fallback_is_igpu.is_none() {
-                fallback_is_igpu = Some(is_igpu);
-            }
+        }
+        let dev_str = String::from_utf16_lossy(&dd.DeviceString)
+            .trim_end_matches('\0')
+            .to_lowercase();
+        if (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0 {
+            primary_str = Some(dev_str);
+            break;
+        }
+        if fallback_str.is_none() {
+            fallback_str = Some(dev_str);
         }
     }
-    fallback_is_igpu.unwrap_or(false)
+
+    if let Some(name) = primary_str.or(fallback_str) {
+        if name.contains("nvidia")
+            || name.contains("geforce")
+            || name.contains("rtx")
+            || name.contains("gtx")
+            || name.contains("quadro")
+            || name.contains("radeon rx")
+            || name.contains("arc a")
+            || name.contains("arc b")
+        {
+            return false;
+        }
+        if name.contains("intel")
+            || name.contains("uhd")
+            || name.contains("iris")
+            || name.contains("amd radeon(tm) graphics")
+            || name.contains("amd radeon graphics")
+            || name.contains("vega")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 unsafe fn create_primary_output_duplication() -> Option<(ID3D11Device, IDXGIOutputDuplication)> {
@@ -327,6 +350,7 @@ pub fn sample_live_dxgi_fps() -> Option<DxgiFpsSample> {
                         }
                         Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                             // No new frame presented in the last 110ms
+                            std::thread::sleep(Duration::from_millis(4));
                         }
                         Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
                             need_reset = true;
@@ -396,10 +420,6 @@ pub fn sample_live_dxgi_fps() -> Option<DxgiFpsSample> {
                         }
                     }
                 }
-
-                // AcquireNextFrame(110) already kernel-blocks until the next frame; tiny 2ms yield
-                // keeps CPU <0.2% while tracking 180Hz-360Hz frame pacing smoothly.
-                std::thread::sleep(Duration::from_millis(2));
             }
         });
     }
@@ -1477,16 +1497,18 @@ pub fn set_dark_mode_enabled(dark: bool) -> Result<(), String> {
 ///   shares DWM's iGPU and eliminates cross-GPU PCIe Copy overhead.
 /// - On Desktops / MUX-switched laptops (primary display wired to dGPU like RTX 5060): clears any
 ///   stale `GpuPreference=1;` so Kibo shares DWM's dGPU directly AND DXGI Output Duplication FPS works!
-pub fn ensure_power_saving_gpu_preference() {
+/// Returns `true` if a stale `GpuPreference=1;` was just cleared so the caller can seamlessly relaunch once.
+pub fn ensure_power_saving_gpu_preference() -> bool {
     unsafe {
         let Ok(exe) = std::env::current_exe() else {
-            return;
+            return false;
         };
         let is_igpu_primary = primary_display_is_igpu();
         let exe_str = exe.to_string_lossy().to_string();
         let subkey = to_wide(r"Software\Microsoft\DirectX\UserGpuPreferences");
         let val_name = to_wide(&exe_str);
         let mut hkey = Default::default();
+        let mut cleared_stale = false;
         if RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(subkey.as_ptr()),
@@ -1523,12 +1545,19 @@ pub fn ensure_power_saving_gpu_preference() {
                         std::slice::from_raw_parts(pref.as_ptr() as *const u8, pref.len() * 2);
                     let _ = RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), 0, REG_SZ, Some(bytes));
                 }
-            } else if existing.as_deref() == Some("GpuPreference=1;") {
+            } else if existing
+                .as_deref()
+                .map(|s| s.contains("GpuPreference=1"))
+                .unwrap_or(false)
+            {
                 // Remove stale power-saving pin on dGPU-wired monitors so DXGI DuplicateOutput & DWM share the dGPU
-                let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+                if RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr())).is_ok() {
+                    cleared_stale = true;
+                }
             }
             let _ = RegCloseKey(hkey);
         }
+        cleared_stale
     }
 }
 

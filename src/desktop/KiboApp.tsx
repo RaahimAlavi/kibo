@@ -5731,7 +5731,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     : showVolumeHudInNotch
     ? 38
     : showGameHudInNotch
-    ? 26
+    ? 30
     : notchApiAlert
     ? 40
     : timerAlarmRinging

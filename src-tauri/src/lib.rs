@@ -1440,12 +1440,24 @@ fn start_background_watchers(app: AppHandle) {
 }
 
 pub fn run() {
+    // Run GPU preference alignment BEFORE creating any WebView2/DXGI context.
+    // If a stale GpuPreference=1; pin was just cleared on a dGPU desktop/MUX laptop, seamlessly
+    // relaunch once so Windows immediately binds Kibo to the dGPU (fixing DXGI FPS with zero restart).
+    if win32::ensure_power_saving_gpu_preference()
+        && !std::env::args().any(|a| a == "--gpu-restarted")
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            let mut args: Vec<String> = std::env::args().skip(1).collect();
+            args.push("--gpu-restarted".to_string());
+            if std::process::Command::new(exe).args(args).spawn().is_ok() {
+                std::process::exit(0);
+            }
+        }
+    }
+
     tauri::Builder::default()
         .setup(|app| {
             let handle = app.handle().clone();
-
-            // Prefer integrated/power-saving GPU on dual-GPU laptops so Kibo shares DWM's GPU (no cross-GPU Copy)
-            win32::ensure_power_saving_gpu_preference();
 
             // Read saved settings up front so already-onboarded users boot directly into the compact
             // top-notch window (instead of allocating a full-screen 1080p/1440p/4K GPU surface).
