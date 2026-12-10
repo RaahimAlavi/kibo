@@ -57,9 +57,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetCursorPos, SetWindowPos,
-    SystemParametersInfoW, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
-    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION,
+    ShowWindow, SystemParametersInfoW, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SM_CXSCREEN,
+    SM_CYSCREEN, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WS_CAPTION,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +273,15 @@ unsafe fn create_primary_output_duplication() -> Option<(ID3D11Device, IDXGIOutp
         }
     }
     None
+}
+
+/// Immediately drops any active DXGI Output Duplication session so Windows stays in Hardware
+/// Independent Flip / DirectFlip with 0% GPU Copy overhead when Game HUD FPS is off or hidden.
+pub fn stop_live_dxgi_fps() {
+    DXGI_LAST_TOUCH_MS.store(0, Ordering::Relaxed);
+    if let Ok(mut slot) = DXGI_FPS_LATEST.lock() {
+        *slot = None;
+    }
 }
 
 /// Official, non-admin, 100% anti-cheat safe DXGI Output Duplication FPS counter.
@@ -829,6 +838,26 @@ pub fn force_window_topmost(hwnd_raw: isize, topmost: bool) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Shows a previously hidden overlay HWND topmost WITHOUT stealing keyboard focus from the active app.
+pub fn show_window_no_activate(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
 }

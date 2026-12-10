@@ -121,9 +121,14 @@ export function initTauriBridge(): void {
 
     // Native Telemetry, Game Stats HUD, Clipboard & Screen Vision
     getSystemStats: () => invoke('get_system_stats'),
-    getGameStats: () => invoke('get_game_stats'),
+    getGameStats: (useDxgiFps?: boolean) =>
+      invoke('get_game_stats', {
+        useDxgiFps: typeof useDxgiFps === 'boolean' ? useDxgiFps : true,
+      }),
     setGameHudPassthrough: (enabled: boolean) =>
       invoke('set_game_hud_passthrough', { enabled: Boolean(enabled) }),
+    setGameStealthHidden: (hidden: boolean) =>
+      invoke('set_game_stealth_hidden', { hidden: Boolean(hidden) }),
     runSpeedTest: () => invoke('run_speed_test'),
     getClipboardHistory: () => invoke('get_clipboard_history'),
     deleteClipboardItem: (id: number) => invoke('delete_clipboard_item', { id }),

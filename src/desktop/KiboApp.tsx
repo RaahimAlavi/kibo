@@ -30,6 +30,7 @@ import {
   GameTelemetryData,
   DEFAULT_GAME_HUD_CONFIG,
   estimateGameHudNotchWidth,
+  normalizeGameHudConfig,
 } from '../components/KiboGameStatsHud';
 // @ts-ignore - Allow side-effect CSS import across strict TS 5.6+ configs
 import './desktop-companion.css';
@@ -125,6 +126,9 @@ declare global {
       clearClipboardHistory?: () => Promise<{ success: boolean }>;
       powerAction: (action: 'lock' | 'sleep' | 'restart' | 'shutdown') => Promise<{ success: boolean; error?: string }>;
       getSystemStats: () => Promise<any>;
+      getGameStats?: (useDxgiFps?: boolean) => Promise<GameTelemetryData>;
+      setGameHudPassthrough?: (enabled: boolean) => Promise<boolean>;
+      setGameStealthHidden?: (hidden: boolean) => Promise<boolean>;
       runSpeedTest?: () => Promise<{ success: boolean; downloadMbps: number; uploadMbps: number }>;
       setWallpaper: (imagePath: string) => Promise<{ success: boolean; localPath?: string; error?: string }>;
       getWallpaperDataUrl?: (urlOrPath: string) => Promise<string>;
@@ -1987,20 +1991,12 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         setShortcutsPaused(Boolean(stored.kibo_shortcuts_config.pausedAll));
       }
       if (stored.kibo_game_hud_config && typeof stored.kibo_game_hud_config === 'object') {
-        const rawHud = stored.kibo_game_hud_config as Partial<GameHudConfig>;
-        const needsV2 = !rawHud.hudV2Migrated;
-        const merged: GameHudConfig = {
-          ...DEFAULT_GAME_HUD_CONFIG,
-          ...rawHud,
-          style: rawHud.style || 'ghost',
-          // Migrate legacy top-center 'notch' default to 'top-right' once so competitive scoreboards are unobstructed
-          layout: needsV2 && (!rawHud.layout || rawHud.layout === 'notch') ? 'top-right' : (rawHud.layout || 'top-right'),
-          showGraph: needsV2 ? false : Boolean(rawHud.showGraph),
-          hudV2Migrated: true,
-        };
+        const { config: merged, migrated } = normalizeGameHudConfig(
+          stored.kibo_game_hud_config as Partial<GameHudConfig>
+        );
         setGameHudConfig(merged);
         localStorage.setItem('kibo_game_hud_config', JSON.stringify(merged));
-        if (needsV2) {
+        if (migrated) {
           api?.saveStoredSettings?.({ kibo_game_hud_config: merged });
         }
       }
@@ -2211,34 +2207,30 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     soundFX.setDndMuted(isDndActive);
   }, [isDndActive]);
 
+  // Phase 3: 100% Safe External Game Stats HUD + Zero-FPS-Loss Stealth Mode + Hardware Volume HUD Popup
+  const [gameHudConfig, setGameHudConfig] = useState<GameHudConfig>(() => {
+    try {
+      const raw = localStorage.getItem('kibo_game_hud_config');
+      if (raw) {
+        return normalizeGameHudConfig(JSON.parse(raw) as Partial<GameHudConfig>).config;
+      }
+    } catch (_) {}
+    return DEFAULT_GAME_HUD_CONFIG;
+  });
+  const shouldGameStealthHideRef = useRef<boolean>(false);
+
   useEffect(() => {
-    if (isGameAutoDnd) {
+    const shouldCollapseForGame =
+      isGameAutoDnd ||
+      (gamingShieldState.active && (gameHudConfig.autoHideInGames ?? true) && !gameHudConfig.enabled);
+    if (shouldCollapseForGame) {
       setIsExpanded(false);
       setShowMediaNotch(false);
       setActiveNotchNotification(null);
       setIsTucked(true);
     }
-  }, [isGameAutoDnd]);
+  }, [isGameAutoDnd, gamingShieldState.active, gameHudConfig.autoHideInGames, gameHudConfig.enabled]);
 
-  // Phase 3: 100% Safe External Game Stats HUD + Hardware Volume HUD Popup
-  const [gameHudConfig, setGameHudConfig] = useState<GameHudConfig>(() => {
-    try {
-      const raw = localStorage.getItem('kibo_game_hud_config');
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<GameHudConfig>;
-        const needsV2 = !parsed.hudV2Migrated;
-        return {
-          ...DEFAULT_GAME_HUD_CONFIG,
-          ...parsed,
-          style: parsed.style || 'ghost',
-          layout: needsV2 && (!parsed.layout || parsed.layout === 'notch') ? 'top-right' : (parsed.layout || 'top-right'),
-          showGraph: needsV2 ? false : Boolean(parsed.showGraph),
-          hudV2Migrated: true,
-        };
-      }
-    } catch (_) {}
-    return DEFAULT_GAME_HUD_CONFIG;
-  });
   const [gameStats, setGameStats] = useState<GameTelemetryData | null>(null);
   const [volumeHudEnabled, setVolumeHudEnabled] = useState<boolean>(
     () => localStorage.getItem('kibo_volume_hud_enabled') !== 'false'
@@ -2267,9 +2259,10 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     const api = (window as any).kiboAPI;
     if (!api?.getGameStats) return;
     let alive = true;
+    const allowDxgiFps = Boolean(gameHudConfig.showFps && (gameHudConfig.useDxgiFps ?? true));
     const poll = () => {
       api
-        .getGameStats()
+        .getGameStats(allowDxgiFps)
         .then((snap: GameTelemetryData) => {
           if (alive && snap && typeof snap.fps === 'number') {
             setGameStats(snap);
@@ -2283,7 +2276,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       alive = false;
       clearInterval(id);
     };
-  }, [shouldPollGameStats]);
+  }, [shouldPollGameStats, gameHudConfig.showFps, gameHudConfig.useDxgiFps]);
 
   // Live cross-window settings sync (keeps Notch and dedicated Settings window in lockstep)
   useEffect(() => {
@@ -2409,7 +2402,12 @@ export const KiboApp: React.FC<KiboAppProps> = ({
           if (!payload || typeof payload.volume !== 'number') return;
           setVolumeLevel(payload.volume);
           setIsMuted(Boolean(payload.muted));
-          if (!isSettingsOnlyWindow && volumeHudEnabledRef.current && !isDraggingVolumeRef.current) {
+          if (
+            !isSettingsOnlyWindow &&
+            volumeHudEnabledRef.current &&
+            !isDraggingVolumeRef.current &&
+            !shouldGameStealthHideRef.current
+          ) {
             setVolumeHudPopup({ volume: payload.volume, muted: Boolean(payload.muted) });
             if (volumeHudTimerRef.current) clearTimeout(volumeHudTimerRef.current);
             volumeHudTimerRef.current = setTimeout(() => {
@@ -3846,8 +3844,54 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     gradient: 'linear-gradient(135deg, #0B1929 0%, #1B4975 50%, #5CB8FF 100%)',
   });
 
-    const hasMediaSession = Boolean(osMedia.hasSession && osMedia.title);
+  const hasMediaSession = Boolean(osMedia.hasSession && osMedia.title);
   const isPlayingMedia = Boolean(osMedia.hasSession && osMedia.playing);
+  const [mediaPauseGraceActive, setMediaPauseGraceActive] = useState<boolean>(false);
+  const prevShowMiniMediaRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (isPlayingMedia) {
+      setMediaPauseGraceActive(true);
+      return;
+    }
+    if (!hasMediaSession) {
+      setMediaPauseGraceActive(false);
+      return;
+    }
+    // Brief ~2.5s grace delay on pause so track skips or buffering never flicker back to Kibo
+    const timer = setTimeout(() => setMediaPauseGraceActive(false), 2500);
+    return () => clearTimeout(timer);
+  }, [isPlayingMedia, hasMediaSession]);
+
+  const showMiniMediaNotch = hasMediaSession && (isPlayingMedia || mediaPauseGraceActive);
+  const hasPausedMediaReady = hasMediaSession && !showMiniMediaNotch;
+
+  // When a playing track pauses and hands the top notch back to Kibo, wake Kibo smoothly so users
+  // see Kibo at the top instead of collapsing straight to a thin tucked sliver.
+  useEffect(() => {
+    const wasShowing = prevShowMiniMediaRef.current;
+    prevShowMiniMediaRef.current = showMiniMediaNotch;
+    if (
+      wasShowing &&
+      !showMiniMediaNotch &&
+      hasMediaSession &&
+      bootPhase === 'ready' &&
+      !gamingShieldState.active &&
+      !isCinemaMode &&
+      !isExpanded &&
+      !showMediaNotch
+    ) {
+      setIsTucked(false);
+    }
+  }, [
+    showMiniMediaNotch,
+    hasMediaSession,
+    bootPhase,
+    gamingShieldState.active,
+    isCinemaMode,
+    isExpanded,
+    showMediaNotch,
+  ]);
   const activeMediaTitle = osMedia.title || '';
   const activeMediaArtist = osMedia.artist || osMedia.source || '';
   const activeMediaArtwork = osMedia.thumbnail || '';
@@ -3996,7 +4040,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       !stopwatchRunning &&
       stopwatchMs === 0 &&
       askNotchPhase === 'idle' &&
-      !hasMediaSession &&
+      !showMiniMediaNotch &&
       !notchApiAlert &&
       !isFileDraggingOverNotch &&
       !isGameHudInNotchNow &&
@@ -4039,7 +4083,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     stopwatchRunning,
     stopwatchMs,
     askNotchPhase,
-    hasMediaSession,
+    showMiniMediaNotch,
     notchApiAlert,
     isFileDraggingOverNotch,
     shouldPollGameStats,
@@ -4296,6 +4340,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
   useEffect(() => {
     if (!window.kiboAPI?.getNowPlaying) return;
     const checkMedia = async () => {
+      if (shouldGameStealthHideRef.current) return;
       try {
         const info: any = await window.kiboAPI?.getNowPlaying?.();
         if (info) {
@@ -5692,8 +5737,8 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     !showVolumeHudInNotch;
   const isStopwatchNotchActive = !isExpanded && !showProactiveBanner && !showNotchNotification && !showMediaNotch && !isCompactAskBar && !showVolumeHudInNotch && !showGameHudInNotch && (stopwatchRunning || stopwatchMs > 0);
   const isTimerNotchActive = !isExpanded && !showProactiveBanner && !showNotchNotification && !showMediaNotch && !isCompactAskBar && !showVolumeHudInNotch && !showGameHudInNotch && (isTimerRunning || isTimerSessionActive || timerSeconds < timerTotalSeconds || timerAlarmRinging || isStopwatchNotchActive);
-  const isMiniMediaPill = (!isCinemaMode || isCinemaPeek) && (bootPhase === 'ready' || bootPhase === 'tucking') && !isExpanded && !showProactiveBanner && !showNotchNotification && !showMediaNotch && !isCompactAskBar && !isTimerNotchActive && !notchApiAlert && !isFileDraggingOverNotch && !showVolumeHudInNotch && !showGameHudInNotch && hasMediaSession;
-  const isTuckedSliver = ((isCinemaMode && !isCinemaPeek) || isTucked || bootPhase === 'sleeping' || (bootPhase === 'tucking' && !hasMediaSession)) && !isExpanded && !showProactiveBanner && !showNotchNotification && !showMediaNotch && !isTimerNotchActive && !isCompactAskBar && !isMiniMediaPill && !notchApiAlert && !isFileDraggingOverNotch && !showVolumeHudInNotch && !showGameHudInNotch;
+  const isMiniMediaPill = (!isCinemaMode || isCinemaPeek) && (bootPhase === 'ready' || bootPhase === 'tucking') && !isExpanded && !showProactiveBanner && !showNotchNotification && !showMediaNotch && !isCompactAskBar && !isTimerNotchActive && !notchApiAlert && !isFileDraggingOverNotch && !showVolumeHudInNotch && !showGameHudInNotch && showMiniMediaNotch;
+  const isTuckedSliver = ((isCinemaMode && !isCinemaPeek) || isTucked || bootPhase === 'sleeping' || (bootPhase === 'tucking' && !showMiniMediaNotch)) && !isExpanded && !showProactiveBanner && !showNotchNotification && !showMediaNotch && !isTimerNotchActive && !isCompactAskBar && !isMiniMediaPill && !notchApiAlert && !isFileDraggingOverNotch && !showVolumeHudInNotch && !showGameHudInNotch;
 
   const archSize = (isTuckedSliver || bootPhase === 'sleeping') ? 9 : showProactiveBanner || isFileDraggingOverNotch || showNotchNotification ? 20 : isMiniMediaPill || isCompactAskBar || isTimerNotchActive || notchApiAlert || showVolumeHudInNotch || showGameHudInNotch ? 16 : 22;
 
@@ -8828,10 +8873,10 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       return;
     }
 
-    // When the music player is showing:
-    // When it is the compact mini pill (!showMediaNotch), it is only clickable.
-    // When it gets bigger (showMediaNotch is true), scrolling down expands directly to the navs!
-    if (hasMediaSession) {
+    // When the live playing music pill is showing:
+    // - Compact mini pill (!showMediaNotch) is click-only so stray page scrolls don't open tabs.
+    // - Expanded quick Media Notch (showMediaNotch) scrolls straight into the full Media tab.
+    if (showMiniMediaNotch) {
       if (showMediaNotch) {
         setActiveTab('Media');
         setShowMediaNotch(false);
@@ -8840,11 +8885,20 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       return;
     }
 
+    if (showMediaNotch) {
+      setActiveTab('Media');
+      setShowMediaNotch(false);
+      setIsExpanded(true);
+      return;
+    }
+
     // Scroll down MUST NOT wake or expand when the notch is small and Kibo is hidden
     if (isTucked) return;
 
     if (!isExpanded) {
-      setActiveTab('Chat');
+      // Option A: When a paused music source is still open and Kibo is visible at the top,
+      // scrolling down directs straight to the Media tab so users can resume playback immediately.
+      setActiveTab(hasMediaSession ? 'Media' : 'Chat');
       setShowMediaNotch(false);
       setIsExpanded(true);
     }
@@ -9538,8 +9592,32 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     : 'notch';
   const lastSurfaceRankRef = useRef<number>(0);
 
+  // Zero-FPS-Loss Gaming Stealth Mode: when a game is foreground and the Game Stats HUD is OFF,
+  // truly hide Kibo's OS window (Win32 SW_HIDE) so it consumes 0 MPO planes and 0% GPU on Optimus laptops.
+  const shouldGameStealthHide =
+    !isSettingsOnlyWindow &&
+    gamingShieldState.active &&
+    (gameHudConfig.autoHideInGames ?? true) &&
+    !gameHudConfig.enabled &&
+    onboardingStep === null &&
+    !lassoActive &&
+    !showCompanionWindow &&
+    !isExpanded;
+
   useEffect(() => {
+    shouldGameStealthHideRef.current = shouldGameStealthHide;
     if (isSettingsOnlyWindow) return;
+    window.kiboAPI?.setGameStealthHidden?.(shouldGameStealthHide);
+    return () => {
+      if (shouldGameStealthHide) {
+        shouldGameStealthHideRef.current = false;
+        window.kiboAPI?.setGameStealthHidden?.(false);
+      }
+    };
+  }, [isSettingsOnlyWindow, shouldGameStealthHide]);
+
+  useEffect(() => {
+    if (isSettingsOnlyWindow || shouldGameStealthHide) return;
     // ALWAYS expand immediately (0ms) for 'notch' or 'fullscreen' so the WebView2 viewport
     // can NEVER clip an open Chat/notch panel at 160px; only debounce shrinking down to idle 'tucked'.
     if (desiredSurfaceMode !== 'tucked') {
@@ -9552,7 +9630,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       window.kiboAPI?.setOverlaySurface?.(false, true, 'tucked');
     }, 3500);
     return () => clearTimeout(timer);
-  }, [isSettingsOnlyWindow, needsFullscreenOverlay, isIdleLowMemSurface, desiredSurfaceMode]);
+  }, [isSettingsOnlyWindow, shouldGameStealthHide, needsFullscreenOverlay, isIdleLowMemSurface, desiredSurfaceMode]);
 
   return (
     <div
@@ -10462,6 +10540,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                     bootPhase === 'sleeping' ||
                     bootPhase === 'tucking' ||
                     (isCinemaMode && !isCinemaPeek) ||
+                    shouldGameStealthHide ||
                     onboardingStep !== null
                   }
                   interactive={true}
@@ -10471,6 +10550,48 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                   onClick={handleKiboPoke}
                 />
               </div>
+              {hasPausedMediaReady && !isTucked && bootPhase === 'ready' && (
+                <button
+                  type="button"
+                  title={`Paused: ${activeMediaTitle || 'Media'} - Scroll down or click for Media`}
+                  aria-label="Open Media tab to resume paused music"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setActiveTab('Media');
+                    setShowMediaNotch(false);
+                    setIsExpanded(true);
+                  }}
+                  style={{
+                    position: 'absolute',
+                    right: 16,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    width: 18,
+                    height: 18,
+                    borderRadius: '50%',
+                    border: 'none',
+                    background: 'transparent',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    padding: 0,
+                    cursor: 'pointer',
+                    zIndex: 5,
+                  }}
+                >
+                  <span
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: '50%',
+                      background: mediaArtPalette.accent,
+                      boxShadow: `0 0 8px rgba(${mediaArtPalette.rgb}, 0.85)`,
+                      opacity: 0.9,
+                      display: 'block',
+                    }}
+                  />
+                </button>
+              )}
             </div>
           )}
 

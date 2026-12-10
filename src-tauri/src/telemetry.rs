@@ -9,8 +9,9 @@ use std::io::{BufRead, BufReader, Cursor};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Disks, Networks, System};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -81,13 +82,23 @@ static SYS_STATE: Lazy<Mutex<(System, Networks, Instant, u64, u64)>> = Lazy::new
 static LATEST_GPU: Lazy<Mutex<Option<GpuStats>>> = Lazy::new(|| Mutex::new(None));
 static NVIDIA_STARTED: Lazy<Mutex<bool>> = Lazy::new(|| Mutex::new(false));
 static PING_STARTED: Lazy<Mutex<bool>> = Lazy::new(|| Mutex::new(false));
+static TELEMETRY_LAST_TOUCH_MS: AtomicU64 = AtomicU64::new(0);
+static PING_LAST_TOUCH_MS: AtomicU64 = AtomicU64::new(0);
 static LATEST_PING_MS: Lazy<Mutex<Option<i32>>> = Lazy::new(|| Mutex::new(None));
 static DWM_TRACKER: Lazy<Mutex<(u64, Instant, Vec<f64>, Vec<i32>)>> =
     Lazy::new(|| Mutex::new((0, Instant::now(), Vec::new(), Vec::new())));
 static CLIPBOARD_STORE: Lazy<Mutex<Vec<ClipboardItem>>> = Lazy::new(|| Mutex::new(Vec::new()));
 static LAST_CLIP_STATE: Lazy<Mutex<(String, u64)>> = Lazy::new(|| Mutex::new((String::new(), 0)));
 
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub fn start_ping_watcher_once() {
+    PING_LAST_TOUCH_MS.store(now_epoch_ms(), Ordering::Relaxed);
     let mut started = match PING_STARTED.lock() {
         Ok(g) => g,
         Err(_) => return,
@@ -102,6 +113,7 @@ pub fn start_ping_watcher_once() {
         use std::net::{SocketAddr, TcpStream};
         // Probe multiple Anycast DNS edges and keep the closest (lowest RTT) route so a single
         // misrouted carrier hop (e.g. 195ms to 1.1.1.1:443) never skews network latency.
+        // Auto-sleeps with 0% network/CPU usage whenever Game HUD has not polled for >9s.
         let targets: [SocketAddr; 4] = [
             "8.8.8.8:53".parse().unwrap(),
             "1.1.1.1:53".parse().unwrap(),
@@ -109,6 +121,11 @@ pub fn start_ping_watcher_once() {
             "9.9.9.9:53".parse().unwrap(),
         ];
         loop {
+            let idle_ms = now_epoch_ms().saturating_sub(PING_LAST_TOUCH_MS.load(Ordering::Relaxed));
+            if idle_ms > 9_000 {
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
             let mut best_ms: Option<i32> = None;
             for addr in &targets {
                 let t0 = Instant::now();
@@ -129,6 +146,7 @@ pub fn start_ping_watcher_once() {
 }
 
 pub fn start_nvidia_watcher_once() {
+    TELEMETRY_LAST_TOUCH_MS.store(now_epoch_ms(), Ordering::Relaxed);
     let mut started = match NVIDIA_STARTED.lock() {
         Ok(g) => g,
         Err(_) => return,
@@ -140,19 +158,31 @@ pub fn start_nvidia_watcher_once() {
     drop(started);
 
     std::thread::spawn(|| {
-        let child = Command::new("nvidia-smi")
-            .args([
-                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,clocks.gr",
-                "--format=csv,noheader,nounits",
-                "-l",
-                "1",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
+        loop {
+            let idle_ms =
+                now_epoch_ms().saturating_sub(TELEMETRY_LAST_TOUCH_MS.load(Ordering::Relaxed));
+            if idle_ms > 9_000 {
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
 
-        if let Ok(mut proc) = child {
+            let child = Command::new("nvidia-smi")
+                .args([
+                    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,clocks.gr",
+                    "--format=csv,noheader,nounits",
+                    "-l",
+                    "1",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn();
+
+            let Ok(mut proc) = child else {
+                // No NVIDIA driver / nvidia-smi binary on this system: exit watcher cleanly
+                break;
+            };
+
             if let Some(stdout) = proc.stdout.take() {
                 let reader = BufReader::new(stdout);
                 for line in reader.lines().map_while(Result::ok) {
@@ -177,9 +207,16 @@ pub fn start_nvidia_watcher_once() {
                             });
                         }
                     }
+                    // Auto-terminate nvidia-smi subprocess when no telemetry caller is active (>9s idle)
+                    if now_epoch_ms().saturating_sub(TELEMETRY_LAST_TOUCH_MS.load(Ordering::Relaxed))
+                        > 9_000
+                    {
+                        break;
+                    }
                 }
             }
             let _ = proc.kill();
+            let _ = proc.wait();
         }
     });
 }

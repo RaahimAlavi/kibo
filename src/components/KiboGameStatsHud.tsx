@@ -4,6 +4,8 @@ import React from 'react';
 
 export interface GameHudConfig {
   enabled: boolean;
+  autoHideInGames: boolean;
+  useDxgiFps: boolean;
   previewOnDesktop: boolean;
   layout: 'notch' | 'top-left' | 'top-right';
   style: 'ghost' | 'stealth' | 'stack';
@@ -16,10 +18,13 @@ export interface GameHudConfig {
   showPing: boolean;
   showGraph: boolean;
   hudV2Migrated?: boolean;
+  hudV3Migrated?: boolean;
 }
 
 export const DEFAULT_GAME_HUD_CONFIG: GameHudConfig = {
-  enabled: true,
+  enabled: false,
+  autoHideInGames: true,
+  useDxgiFps: true,
   previewOnDesktop: false,
   layout: 'top-right',
   style: 'ghost',
@@ -32,7 +37,41 @@ export const DEFAULT_GAME_HUD_CONFIG: GameHudConfig = {
   showPing: true,
   showGraph: false,
   hudV2Migrated: true,
+  hudV3Migrated: true,
 };
+
+export function normalizeGameHudConfig(raw?: Partial<GameHudConfig> | null): {
+  config: GameHudConfig;
+  migrated: boolean;
+} {
+  if (!raw || typeof raw !== 'object') {
+    return { config: { ...DEFAULT_GAME_HUD_CONFIG }, migrated: false };
+  }
+  const needsV2 = !raw.hudV2Migrated;
+  const needsV3 = !raw.hudV3Migrated;
+  const config: GameHudConfig = {
+    ...DEFAULT_GAME_HUD_CONFIG,
+    ...raw,
+    // One-time v3 optimization: switch Game HUD to opt-in + enable Zero-FPS-Loss OS Stealth Hide
+    // so Optimus gaming laptops keep Hardware Independent Flip (full uncapped FPS) out of the box.
+    enabled: needsV3 ? false : Boolean(raw.enabled),
+    autoHideInGames: needsV3
+      ? true
+      : typeof raw.autoHideInGames === 'boolean'
+      ? raw.autoHideInGames
+      : true,
+    useDxgiFps: typeof raw.useDxgiFps === 'boolean' ? raw.useDxgiFps : true,
+    style: raw.style || 'ghost',
+    layout:
+      needsV2 && (!raw.layout || raw.layout === 'notch')
+        ? 'top-right'
+        : raw.layout || 'top-right',
+    showGraph: needsV2 ? false : Boolean(raw.showGraph),
+    hudV2Migrated: true,
+    hudV3Migrated: true,
+  };
+  return { config, migrated: needsV2 || needsV3 };
+}
 
 export interface GameTelemetryData {
   fps: number;

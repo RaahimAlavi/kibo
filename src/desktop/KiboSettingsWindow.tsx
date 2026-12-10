@@ -5,7 +5,11 @@ import { KiboDropdown } from '../components/KiboDropdown';
 import { voiceEngine, KiboVoiceName } from '../lib/voiceEngine';
 import { soundFX } from '../lib/soundFX';
 import { SOUL_SKINS } from '../lib/soulMath';
-import { GameHudConfig, DEFAULT_GAME_HUD_CONFIG } from '../components/KiboGameStatsHud';
+import {
+  GameHudConfig,
+  DEFAULT_GAME_HUD_CONFIG,
+  normalizeGameHudConfig,
+} from '../components/KiboGameStatsHud';
 import { KiboLogoIcon } from '../components/KiboLogoIcon';
 
 type SettingsSection = 'Appearance' | 'GameHud' | 'General' | 'Voice' | 'Shortcuts' | 'Account' | 'About';
@@ -150,16 +154,7 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
     try {
       const raw = localStorage.getItem('kibo_game_hud_config');
       if (raw) {
-        const parsed = JSON.parse(raw) as Partial<GameHudConfig>;
-        const needsV2 = !parsed.hudV2Migrated;
-        return {
-          ...DEFAULT_GAME_HUD_CONFIG,
-          ...parsed,
-          style: parsed.style || 'ghost',
-          layout: needsV2 && (!parsed.layout || parsed.layout === 'notch') ? 'top-right' : (parsed.layout || 'top-right'),
-          showGraph: needsV2 ? false : Boolean(parsed.showGraph),
-          hudV2Migrated: true,
-        };
+        return normalizeGameHudConfig(JSON.parse(raw) as Partial<GameHudConfig>).config;
       }
     } catch (_) {}
     return DEFAULT_GAME_HUD_CONFIG;
@@ -167,7 +162,7 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
 
   const persistGameHud = (patch: Partial<GameHudConfig>) => {
     setGameHud((prev) => {
-      const next = { ...prev, ...patch };
+      const next = { ...prev, ...patch, hudV2Migrated: true, hudV3Migrated: true };
       localStorage.setItem('kibo_game_hud_config', JSON.stringify(next));
       api?.saveStoredSettings?.({ kibo_game_hud_config: next });
       return next;
@@ -228,7 +223,8 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
       if (typeof s.kibo_sfx_enabled === 'boolean') setSfxEnabled(s.kibo_sfx_enabled);
       if (typeof s.kibo_volume_hud_enabled === 'boolean') setVolumeHudEnabled(s.kibo_volume_hud_enabled);
       if (s.kibo_game_hud_config && typeof s.kibo_game_hud_config === 'object') {
-        setGameHud({ ...DEFAULT_GAME_HUD_CONFIG, ...s.kibo_game_hud_config });
+        const { config } = normalizeGameHudConfig(s.kibo_game_hud_config as Partial<GameHudConfig>);
+        setGameHud(config);
       }
       if (typeof s.kibo_voice_tts === 'boolean') setVoiceTts(s.kibo_voice_tts);
       if (typeof s.kibo_elevenlabs_model === 'string') setElevenModel(s.kibo_elevenlabs_model);
@@ -975,12 +971,36 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
               <div style={cardStyle}>
                 <div style={rowStyle}>
                   <div>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>Zero-FPS-Loss Auto-Hide in Games</div>
+                    <div style={{ fontSize: 11.5, color: '#8E8E93' }}>
+                      Hides Kibo at the OS window level during games when the HUD is off (0% GPU, full uncapped FPS on laptops)
+                    </div>
+                  </div>
+                  {toggleBtn(gameHud.autoHideInGames ?? true, () =>
+                    persistGameHud({ autoHideInGames: !(gameHud.autoHideInGames ?? true) })
+                  )}
+                </div>
+
+                <div style={rowStyle}>
+                  <div>
                     <div style={{ fontSize: 13, fontWeight: 600 }}>Enable Game Stats HUD</div>
                     <div style={{ fontSize: 11.5, color: '#8E8E93' }}>
-                      Automatically show live FPS, frametime, GPU, CPU, RAM, and ping when a game is detected
+                      Opt-in live FPS, frametime, GPU, CPU, RAM, and ping overlay while gaming
                     </div>
                   </div>
                   {toggleBtn(gameHud.enabled, () => persistGameHud({ enabled: !gameHud.enabled }))}
+                </div>
+
+                <div style={rowStyle}>
+                  <div>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>Live DXGI FPS Capture</div>
+                    <div style={{ fontSize: 11.5, color: '#8E8E93' }}>
+                      Accurate frame counter for borderless games. Turn OFF on dual-GPU laptops if FPS drops near screen Hz
+                    </div>
+                  </div>
+                  {toggleBtn(gameHud.useDxgiFps ?? true, () =>
+                    persistGameHud({ useDxgiFps: !(gameHud.useDxgiFps ?? true) })
+                  )}
                 </div>
 
                 <div style={rowStyle}>

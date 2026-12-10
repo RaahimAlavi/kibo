@@ -7,6 +7,7 @@ mod win32;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
@@ -109,6 +110,47 @@ static SHORTCUTS: Lazy<Mutex<ShortcutsConfig>> =
 
 static OVERLAY_SURFACE: Lazy<Mutex<(Option<String>, Option<bool>)>> =
     Lazy::new(|| Mutex::new((None, None)));
+
+static GAME_STEALTH_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+fn apply_game_stealth_hidden(app: &AppHandle, hidden: bool) {
+    let prev = GAME_STEALTH_HIDDEN.swap(hidden, Ordering::SeqCst);
+    if let Some(win) = app.get_webview_window("main") {
+        if hidden {
+            win32::stop_live_dxgi_fps();
+            let _ = win.set_ignore_cursor_events(true);
+            set_webview_memory_low(&win, true);
+            // Real Win32 SW_HIDE consumes 0 MPO planes and 0% GPU so competitive games on Optimus
+            // laptops stay in Windows Hardware Independent Flip at full uncapped FPS.
+            let _ = win.hide();
+        } else if prev || !win.is_visible().unwrap_or(true) {
+            let (mode, low_mem) = OVERLAY_SURFACE
+                .lock()
+                .map(|st| (st.0.clone().unwrap_or_else(|| "tucked".to_string()), st.1.unwrap_or(true)))
+                .unwrap_or_else(|_| ("tucked".to_string(), true));
+            if !low_mem {
+                set_webview_memory_low(&win, false);
+            }
+            apply_overlay_geometry(&win, &mode);
+            if let Ok(hwnd) = win.hwnd() {
+                win32::show_window_no_activate(hwnd.0 as isize);
+                #[cfg(windows)]
+                {
+                    let _ = win.with_webview(|wv| unsafe {
+                        let _ = wv.controller().SetIsVisible(true);
+                    });
+                }
+            } else {
+                let _ = win.show();
+            }
+            let _ = win.set_always_on_top(true);
+            let _ = win.set_ignore_cursor_events(true);
+            if low_mem {
+                set_webview_memory_low(&win, true);
+            }
+        }
+    }
+}
 
 fn set_webview_memory_low(win: &tauri::WebviewWindow, low: bool) {
     #[cfg(windows)]
@@ -352,6 +394,9 @@ fn set_overlay_surface(
     } else {
         (true, true)
     };
+    if GAME_STEALTH_HIDDEN.load(Ordering::Relaxed) {
+        return;
+    }
     if let Some(win) = app.get_webview_window("main") {
         // Wake WebView2 memory BEFORE expanding so SetBounds never races LOW-memory suspend
         if mem_changed && !low_memory {
@@ -376,6 +421,9 @@ fn set_show_taskbar(app: AppHandle, show: bool) -> bool {
 
 #[tauri::command]
 fn set_always_on_top(app: AppHandle, flag: bool) -> bool {
+    if flag {
+        GAME_STEALTH_HIDDEN.store(false, Ordering::SeqCst);
+    }
     if let Some(win) = app.get_webview_window("main") {
         if flag {
             let _ = win.unminimize();
@@ -592,10 +640,22 @@ fn set_game_hud_passthrough(enabled: bool) -> bool {
 }
 
 #[tauri::command]
-async fn get_game_stats() -> telemetry::GameTelemetrySnapshot {
-    tokio::task::spawn_blocking(|| {
+fn set_game_stealth_hidden(app: AppHandle, hidden: bool) -> bool {
+    apply_game_stealth_hidden(&app, hidden);
+    hidden
+}
+
+#[tauri::command]
+async fn get_game_stats(use_dxgi_fps: Option<bool>) -> telemetry::GameTelemetrySnapshot {
+    let allow_dxgi = use_dxgi_fps.unwrap_or(true);
+    tokio::task::spawn_blocking(move || {
         let dwm = win32::sample_dwm_timing();
-        let dxgi = win32::sample_live_dxgi_fps().map(|s| (s.fps, s.low_1_fps, s.frametime_ms));
+        let dxgi = if allow_dxgi {
+            win32::sample_live_dxgi_fps().map(|s| (s.fps, s.low_1_fps, s.frametime_ms))
+        } else {
+            win32::stop_live_dxgi_fps();
+            None
+        };
         telemetry::get_game_stats_snapshot(dwm, dxgi)
     })
     .await
@@ -1215,6 +1275,11 @@ fn start_background_watchers(app: AppHandle) {
             let mut last_sig = String::new();
 
             loop {
+                if GAME_STEALTH_HIDDEN.load(Ordering::Relaxed) {
+                    last_sig.clear();
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
                 std::thread::sleep(Duration::from_millis(20));
                 let Some(win) = handle.get_webview_window("main") else {
                     continue;
@@ -1388,6 +1453,9 @@ fn start_background_watchers(app: AppHandle) {
                             let start = *ask_press_start.get_or_insert_with(Instant::now);
                             if start.elapsed() >= hold_threshold {
                                 ask_held = true;
+                                if GAME_STEALTH_HIDDEN.load(Ordering::Relaxed) {
+                                    apply_game_stealth_hidden(&handle, false);
+                                }
                                 let _ = handle.emit("hotkey-event", "ASK_DOWN");
                             }
                         }
@@ -1412,6 +1480,9 @@ fn start_background_watchers(app: AppHandle) {
                             let start = *dictate_press_start.get_or_insert_with(Instant::now);
                             if start.elapsed() >= hold_threshold {
                                 dictate_held = true;
+                                if GAME_STEALTH_HIDDEN.load(Ordering::Relaxed) {
+                                    apply_game_stealth_hidden(&handle, false);
+                                }
                                 let _ = handle.emit("hotkey-event", "DICTATE_DOWN");
                             }
                         }
@@ -1436,6 +1507,9 @@ fn start_background_watchers(app: AppHandle) {
                             let start = *lasso_press_start.get_or_insert_with(Instant::now);
                             if start.elapsed() >= hold_threshold {
                                 lasso_held = true;
+                                if GAME_STEALTH_HIDDEN.load(Ordering::Relaxed) {
+                                    apply_game_stealth_hidden(&handle, false);
+                                }
                                 if let Ok(mut hb) = HITBOX.lock() {
                                     hb.lasso_active = true;
                                 }
@@ -1754,6 +1828,7 @@ pub fn run() {
                         });
                     }
                     "expand" => {
+                        GAME_STEALTH_HIDDEN.store(false, Ordering::SeqCst);
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.unminimize();
                             let _ = win.show();
@@ -1790,6 +1865,7 @@ pub fn run() {
                         ..
                     } = event
                     {
+                        GAME_STEALTH_HIDDEN.store(false, Ordering::SeqCst);
                         if let Some(win) = tray.app_handle().get_webview_window("main") {
                             let _ = win.unminimize();
                             let _ = win.show();
@@ -1839,6 +1915,7 @@ pub fn run() {
             get_system_stats,
             get_game_stats,
             set_game_hud_passthrough,
+            set_game_stealth_hidden,
             run_speed_test,
             get_clipboard_history,
             delete_clipboard_item,
