@@ -194,10 +194,421 @@ pub async fn elevenlabs_speak(opts: ElevenLabsRequest) -> Option<Vec<u8>> {
     None
 }
 
+const KIBO_EXT_ICON_PNG: &[u8] = include_bytes!("../../public/icon-256.png");
+
+fn resolve_chrome_last_used_profile(local_app_data: &Path) -> String {
+    let local_state = local_app_data
+        .join("Google")
+        .join("Chrome")
+        .join("User Data")
+        .join("Local State");
+    if let Ok(raw) = fs::read_to_string(local_state) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(p) = v
+                .get("profile")
+                .and_then(|pr| pr.get("last_used"))
+                .and_then(|u| u.as_str())
+            {
+                let trimmed = p.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+    "Default".to_string()
+}
+
+/// Launches Chrome (or Brave/Edge fallback) directly and navigates its address bar to an internal
+/// browser page like `chrome://extensions/` WITHOUT passing `chrome://` to Windows Shell
+/// (which would pop up "Get an app to open this 'chrome' link").
+pub fn open_chrome_internal_url(internal_url: &str) -> bool {
+    let target_url = if internal_url.trim().is_empty() {
+        "chrome://extensions/".to_string()
+    } else {
+        internal_url.trim().to_string()
+    };
+
+    let program_files = std::env::var("PROGRAMFILES").unwrap_or_else(|_| r"C:\Program Files".into());
+    let program_files_x86 =
+        std::env::var("PROGRAMFILES(X86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
+    let local_app_data_str = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| {
+        dirs::home_dir()
+            .unwrap_or_default()
+            .join("AppData")
+            .join("Local")
+            .to_string_lossy()
+            .to_string()
+    });
+    let local_app_data = PathBuf::from(&local_app_data_str);
+
+    let chrome_candidates = [
+        PathBuf::from(&program_files).join(r"Google\Chrome\Application\chrome.exe"),
+        PathBuf::from(&program_files_x86).join(r"Google\Chrome\Application\chrome.exe"),
+        local_app_data.join(r"Google\Chrome\Application\chrome.exe"),
+    ];
+    let brave_candidates = [
+        PathBuf::from(&program_files).join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        PathBuf::from(&program_files_x86).join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        local_app_data.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+    ];
+    let edge_candidates = [
+        PathBuf::from(&program_files_x86).join(r"Microsoft\Edge\Application\msedge.exe"),
+        PathBuf::from(&program_files).join(r"Microsoft\Edge\Application\msedge.exe"),
+    ];
+
+    let (browser_exe, expected_proc, nav_url, profile_arg): (
+        Option<PathBuf>,
+        &'static str,
+        String,
+        Option<String>,
+    ) = if let Some(exe) = chrome_candidates.into_iter().find(|p| p.exists()) {
+        let profile = resolve_chrome_last_used_profile(&local_app_data);
+        (
+            Some(exe),
+            "chrome",
+            target_url.clone(),
+            Some(format!("--profile-directory={}", profile)),
+        )
+    } else if let Some(exe) = brave_candidates.into_iter().find(|p| p.exists()) {
+        (Some(exe), "brave", target_url.clone(), None)
+    } else if let Some(exe) = edge_candidates.into_iter().find(|p| p.exists()) {
+        let edge_url = if target_url.to_lowercase().starts_with("chrome://") {
+            format!("edge://{}", &target_url[9..])
+        } else {
+            target_url.clone()
+        };
+        (Some(exe), "msedge", edge_url, None)
+    } else {
+        (None, "chrome", target_url.clone(), None)
+    };
+
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        let _ = cb.set_text(nav_url.clone());
+    }
+
+    let launched = if let Some(exe) = browser_exe {
+        let mut cmd = Command::new(exe);
+        if let Some(p_arg) = profile_arg {
+            cmd.arg(p_arg);
+        }
+        cmd.arg("about:blank");
+        cmd.spawn().is_ok()
+    } else {
+        // Fallback: open Chrome download page via standard https:// URL if no Chromium browser is installed
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", "https://www.google.com/chrome/"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        return false;
+    };
+
+    if !launched {
+        return false;
+    }
+
+    // Chromium ignores chrome:// URLs passed as OS CLI args; once the browser focuses,
+    // navigate its active address bar natively via Win32 Ctrl+L -> Ctrl+V -> Enter.
+    std::thread::spawn(move || {
+        for _ in 0..22 {
+            std::thread::sleep(Duration::from_millis(100));
+            let fg = crate::win32::get_foreground_info();
+            let proc_low = fg.proc_name.to_lowercase();
+            if proc_low == expected_proc
+                || proc_low == "chrome"
+                || proc_low == "brave"
+                || proc_low == "msedge"
+            {
+                std::thread::sleep(Duration::from_millis(120));
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(nav_url.clone());
+                }
+                crate::win32::send_ctrl_key(0x4C); // Ctrl+L (focus address bar)
+                std::thread::sleep(Duration::from_millis(75));
+                crate::win32::send_ctrl_v(true); // Ctrl+V + Enter
+                break;
+            }
+        }
+    });
+
+    true
+}
+
+/// Exports the ready-to-load Kibo Chrome Extension folder (`Desktop\Kibo-Chrome-Extension`)
+/// with icon, manifest v3, background bridge, content script, and popup UI.
+pub fn export_chrome_extension(reveal_in_explorer: bool) -> Value {
+    let base_dir = dirs::desktop_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let ext_dir = base_dir.join("Kibo-Chrome-Extension");
+
+    if let Err(e) = fs::create_dir_all(&ext_dir) {
+        return json!({
+            "success": false,
+            "error": format!("Failed to create extension folder: {}", e),
+        });
+    }
+
+    let manifest_json = r#"{
+  "manifest_version": 3,
+  "name": "Kibo",
+  "version": "1.1.0",
+  "description": "Connects Google Chrome tabs, DOM context, and live web actions directly to Kibo Desktop Companion.",
+  "permissions": ["activeTab", "tabs", "scripting", "storage"],
+  "host_permissions": ["http://127.0.0.1:51742/*"],
+  "icons": {
+    "16": "icon.png",
+    "32": "icon.png",
+    "48": "icon.png",
+    "128": "icon.png"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Kibo",
+    "default_icon": {
+      "16": "icon.png",
+      "32": "icon.png",
+      "48": "icon.png",
+      "128": "icon.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"]
+    }
+  ]
+}"#;
+
+    let background_js = r#"// Kibo Browser Bridge Service Worker
+function syncTabContext(tab) {
+  if (!tab || !tab.url) return;
+  fetch('http://127.0.0.1:51742/api/browser-context', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: tab.title || '', url: tab.url })
+  }).catch(() => {});
+}
+
+chrome.tabs.onActivated.addListener(async (activeInfo) => {
+  try {
+    const tab = await chrome.tabs.get(activeInfo.tabId);
+    syncTabContext(tab);
+  } catch (_) {}
+});
+
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+  if (changeInfo.status === 'complete' && tab && tab.active) {
+    syncTabContext(tab);
+  }
+});
+"#;
+
+    let content_js = r#"// Kibo Content Script Bridge
+(function () {
+  window.addEventListener('message', (event) => {
+    if (event.data && event.data.type === 'KIBO_PAGE_PING') {
+      window.postMessage({ type: 'KIBO_PAGE_PONG', url: location.href, title: document.title }, '*');
+    }
+  });
+})();
+"#;
+
+    let popup_html = r#"<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    * { box-sizing: border-box; user-select: none; }
+    body {
+      width: 288px;
+      margin: 0;
+      padding: 0;
+      background: #0C0C0E;
+      color: #F4F4F5;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, system-ui, sans-serif;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .main { padding: 16px 18px 14px; }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .brand { display: flex; align-items: center; gap: 9px; }
+    .brand-icon { width: 22px; height: 22px; border-radius: 5px; object-fit: contain; }
+    .brand-name { font-size: 14.5px; font-weight: 800; color: #FFFFFF; letter-spacing: -0.01em; }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #94A3B8;
+    }
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: #64748B;
+      transition: all 0.2s ease;
+    }
+    .status-pill.online { color: #38BDF8; }
+    .status-pill.online .status-dot {
+      background: #38BDF8;
+      box-shadow: 0 0 8px rgba(56, 189, 248, 0.75);
+    }
+    .desc { margin: 0 0 14px; font-size: 12px; color: #94A3B8; line-height: 1.48; }
+    .open-btn {
+      width: 100%;
+      height: 38px;
+      border-radius: 999px;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      background: #18191E;
+      color: #F8FAFC;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 4px 14px rgba(0, 0, 0, 0.35);
+      transition: all 0.16s ease;
+    }
+    .open-btn:hover {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: #38BDF8;
+      color: #FFFFFF;
+    }
+    .open-btn:active { transform: scale(0.985); }
+    .footer {
+      padding: 10px 18px;
+      background: #121318;
+      border-top: 1px solid rgba(255, 255, 255, 0.07);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .footer-meta, .privacy-link { font-size: 11px; color: #71717A; text-decoration: none; }
+    .footer-meta:hover { color: #BAE6FD; }
+    .privacy-link:hover { color: #A1A1AA; }
+  </style>
+</head>
+<body>
+  <div class="main">
+    <div class="header">
+      <div class="brand">
+        <img src="icon.png" alt="Kibo" class="brand-icon" />
+        <span class="brand-name">Kibo</span>
+      </div>
+      <div id="statusPill" class="status-pill">
+        <span class="status-dot"></span>
+        <span id="statusText">Offline</span>
+      </div>
+    </div>
+    <p id="statusDesc" class="desc">
+      Kibo isn't open on your PC. Open it and Chrome reconnects on its own.
+    </p>
+    <button id="openKiboBtn" class="open-btn" type="button">
+      <span>Open Kibo</span>
+    </button>
+  </div>
+  <div class="footer">
+    <a id="repoLink" href="https://kiboai.vercel.app" target="_blank" class="footer-meta">
+      Kibo Desktop Companion - v1.1
+    </a>
+    <a href="https://github.com/RaahimAlavi/kibo" target="_blank" class="privacy-link">Privacy</a>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>"#;
+
+    let popup_js = r#"// Kibo Extension Popup Controller
+document.addEventListener('DOMContentLoaded', () => {
+  const statusPill = document.getElementById('statusPill');
+  const statusText = document.getElementById('statusText');
+  const statusDesc = document.getElementById('statusDesc');
+  const openKiboBtn = document.getElementById('openKiboBtn');
+
+  async function checkConnection() {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 900);
+      const res = await fetch('http://127.0.0.1:51742/api/extension-status', {
+        signal: controller.signal,
+        cache: 'no-store'
+      });
+      clearTimeout(timeout);
+      if (res.ok) {
+        statusPill.classList.add('online');
+        statusText.textContent = 'Connected';
+        statusDesc.textContent = 'Connected to Kibo on your PC. Active tab context and browser actions are synced.';
+        openKiboBtn.querySelector('span').textContent = 'Open Kibo Notch';
+        return;
+      }
+    } catch (_) {}
+    statusPill.classList.remove('online');
+    statusText.textContent = 'Offline';
+    statusDesc.textContent = "Kibo isn't open on your PC. Open it and Chrome reconnects on its own.";
+    openKiboBtn.querySelector('span').textContent = 'Open Kibo';
+  }
+
+  openKiboBtn.addEventListener('click', async () => {
+    try {
+      await fetch('http://127.0.0.1:51742/api/open-kibo', { method: 'POST' });
+      checkConnection();
+    } catch (_) {
+      checkConnection();
+    }
+  });
+
+  checkConnection();
+});
+"#;
+
+    let writes = [
+        fs::write(ext_dir.join("manifest.json"), manifest_json),
+        fs::write(ext_dir.join("background.js"), background_js),
+        fs::write(ext_dir.join("content.js"), content_js),
+        fs::write(ext_dir.join("popup.html"), popup_html),
+        fs::write(ext_dir.join("popup.js"), popup_js),
+        fs::write(ext_dir.join("icon.png"), KIBO_EXT_ICON_PNG),
+    ];
+
+    for res in writes {
+        if let Err(e) = res {
+            return json!({
+                "success": false,
+                "error": format!("Failed writing extension files: {}", e),
+            });
+        }
+    }
+
+    let ext_dir_str = ext_dir.to_string_lossy().to_string();
+    if reveal_in_explorer {
+        let _ = show_item_in_folder(&ext_dir_str);
+    }
+
+    json!({
+        "success": true,
+        "extDir": ext_dir_str,
+        "folderPath": ext_dir_str,
+    })
+}
+
 pub fn open_url_or_path(target: &str) -> bool {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return false;
+    }
+    let low = trimmed.to_lowercase();
+    if low.starts_with("chrome://") || low.starts_with("edge://") || low.starts_with("brave://") {
+        return open_chrome_internal_url(trimmed);
     }
     Command::new("cmd")
         .args(["/C", "start", "", trimmed])
@@ -1890,9 +2301,19 @@ pub fn start_chrome_bridge_server(app_handle: tauri::AppHandle) {
 
                 let (status, body) = if first_line.starts_with("OPTIONS ") {
                     ("204 No Content", String::new())
-                } else if first_line.contains("/api/ping") || first_line.contains("/api/status") {
+                } else if first_line.contains("/api/ping")
+                    || first_line.contains("/api/status")
+                    || first_line.contains("/api/extension-status")
+                {
                     ("200 OK", r#"{"ok":true,"app":"Kibo","runtime":"tauri"}"#.to_string())
                 } else if first_line.contains("/api/open-kibo") {
+                    use tauri::Manager;
+                    if let Some(win) = handle.get_webview_window("main") {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_always_on_top(true);
+                    }
+                    let _ = handle.emit("open-companion-tab", "Chat");
                     let _ = handle.emit("expand-island", ());
                     ("200 OK", r#"{"ok":true}"#.to_string())
                 } else if first_line.contains("/api/browser-context") {

@@ -646,8 +646,19 @@ fn set_game_stealth_hidden(app: AppHandle, hidden: bool) -> bool {
 }
 
 #[tauri::command]
-async fn get_game_stats(use_dxgi_fps: Option<bool>) -> telemetry::GameTelemetrySnapshot {
+fn is_optimus_laptop() -> bool {
+    win32::is_primary_display_igpu()
+}
+
+#[tauri::command]
+async fn get_game_stats(
+    use_dxgi_fps: Option<bool>,
+    include_gpu: Option<bool>,
+    include_ping: Option<bool>,
+) -> telemetry::GameTelemetrySnapshot {
     let allow_dxgi = use_dxgi_fps.unwrap_or(true);
+    let want_gpu = include_gpu.unwrap_or(true);
+    let want_ping = include_ping.unwrap_or(true);
     tokio::task::spawn_blocking(move || {
         let dwm = win32::sample_dwm_timing();
         let dxgi = if allow_dxgi {
@@ -656,10 +667,10 @@ async fn get_game_stats(use_dxgi_fps: Option<bool>) -> telemetry::GameTelemetryS
             win32::stop_live_dxgi_fps();
             None
         };
-        telemetry::get_game_stats_snapshot(dwm, dxgi)
+        telemetry::get_game_stats_snapshot(dwm, dxgi, want_gpu, want_ping)
     })
     .await
-    .unwrap_or_else(|_| telemetry::get_game_stats_snapshot(None, None))
+    .unwrap_or_else(|_| telemetry::get_game_stats_snapshot(None, None, false, false))
 }
 
 #[tauri::command]
@@ -842,6 +853,16 @@ async fn get_installed_apps() -> Vec<Value> {
 #[tauri::command]
 fn open_url(url: String) -> Value {
     json!({ "success": services::open_url_or_path(&url) })
+}
+
+#[tauri::command]
+fn export_chrome_extension(reveal_in_explorer: Option<bool>) -> Value {
+    services::export_chrome_extension(reveal_in_explorer.unwrap_or(false))
+}
+
+#[tauri::command]
+fn open_chrome_extensions_page() -> Value {
+    json!({ "success": services::open_chrome_internal_url("chrome://extensions/") })
 }
 
 #[tauri::command]
@@ -1914,6 +1935,7 @@ pub fn run() {
             toggle_system_dark_mode,
             get_system_stats,
             get_game_stats,
+            is_optimus_laptop,
             set_game_hud_passthrough,
             set_game_stealth_hidden,
             run_speed_test,
@@ -1931,6 +1953,8 @@ pub fn run() {
             open_app,
             get_installed_apps,
             open_url,
+            export_chrome_extension,
+            open_chrome_extensions_page,
             show_item_in_folder,
             filter_existing_files,
             convert_file,

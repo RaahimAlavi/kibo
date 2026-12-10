@@ -138,6 +138,10 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub fn is_primary_display_igpu() -> bool {
+    unsafe { primary_display_is_igpu() }
+}
+
 unsafe fn primary_display_is_igpu() -> bool {
     // Use Win32 GDI EnumDisplayDevicesW (NEVER virtualized by DirectX UserGpuPreferences!)
     // so a stale GpuPreference=1; entry can NEVER trick Kibo into thinking a dGPU desktop is an iGPU.
@@ -1151,6 +1155,53 @@ pub fn send_media_key(action: &str) {
         "next" => send_vk_tap(VK_MEDIA_NEXT_TRACK),
         "prev" | "previous" => send_vk_tap(VK_MEDIA_PREV_TRACK),
         _ => {}
+    }
+}
+
+pub fn send_ctrl_key(vk_code: u16) {
+    unsafe {
+        let vk = VIRTUAL_KEY(vk_code);
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_CONTROL,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_CONTROL,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
     }
 }
 

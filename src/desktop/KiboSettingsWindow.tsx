@@ -149,6 +149,8 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
     () => localStorage.getItem('kibo_volume_hud_enabled') !== 'false'
   );
 
+  const [isOptimusLaptop, setIsOptimusLaptop] = useState<boolean>(false);
+
   // Phase 3 Game Stats HUD config
   const [gameHud, setGameHud] = useState<GameHudConfig>(() => {
     try {
@@ -204,6 +206,10 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
     document.body.style.background = '#1A1A1D';
     document.body.style.margin = '0';
     document.body.style.overflow = 'hidden';
+
+    api?.isOptimusLaptop?.().then((v: boolean) => {
+      setIsOptimusLaptop(Boolean(v));
+    }).catch(() => {});
 
     api?.getStoredSettings?.().then((s: Record<string, any>) => {
       if (!s || typeof s !== 'object') return;
@@ -995,11 +1001,25 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
                   <div>
                     <div style={{ fontSize: 13, fontWeight: 600 }}>Live DXGI FPS Capture</div>
                     <div style={{ fontSize: 11.5, color: '#8E8E93' }}>
-                      Accurate frame counter for borderless games. Turn OFF on dual-GPU laptops if FPS drops near screen Hz
+                      {isOptimusLaptop
+                        ? 'Auto-off on Optimus hybrid laptops to avoid extra render latency. Enable only if using MUX / dGPU mode.'
+                        : 'Accurate frame counter for borderless games. Turn OFF on dual-GPU laptops if FPS drops near screen Hz'}
                     </div>
                   </div>
-                  {toggleBtn(gameHud.useDxgiFps ?? true, () =>
-                    persistGameHud({ useDxgiFps: !(gameHud.useDxgiFps ?? true) })
+                  {toggleBtn(
+                    isOptimusLaptop
+                      ? Boolean(gameHud.useDxgiFps && gameHud.dxgiExplicitlyEnabled)
+                      : Boolean(gameHud.useDxgiFps ?? true),
+                    () => {
+                      const currentlyOn = isOptimusLaptop
+                        ? Boolean(gameHud.useDxgiFps && gameHud.dxgiExplicitlyEnabled)
+                        : Boolean(gameHud.useDxgiFps ?? true);
+                      const nextOn = !currentlyOn;
+                      persistGameHud({
+                        useDxgiFps: nextOn,
+                        dxgiExplicitlyEnabled: nextOn,
+                      });
+                    }
                   )}
                 </div>
 
@@ -1097,6 +1117,27 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
                 ))}
               </div>
             </div>
+
+            {isOptimusLaptop && (
+              <div
+                style={{
+                  background: 'rgba(245, 158, 11, 0.08)',
+                  border: '1px solid rgba(245, 158, 11, 0.24)',
+                  borderRadius: 12,
+                  padding: '12px 14px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                }}
+              >
+                <div style={{ fontSize: 12.5, fontWeight: 700, color: '#FBBF24' }}>
+                  Hybrid Laptop Display Detected (Optimus)
+                </div>
+                <div style={{ fontSize: 11.5, color: '#B4B4BC', lineHeight: 1.5 }}>
+                  Your laptop screen is driven through the integrated GPU. Showing any transparent overlay on top of a game forces Windows DWM composition and adds 1-2 frames of render latency. Keep Game HUD OFF (Zero-FPS-Loss Auto-Hide ON) for lowest latency, or switch your laptop to Discrete GPU / MUX mode if you want overlays with zero latency overhead.
+                </div>
+              </div>
+            )}
 
             <div
               style={{

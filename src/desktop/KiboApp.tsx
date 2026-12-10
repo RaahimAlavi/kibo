@@ -126,7 +126,12 @@ declare global {
       clearClipboardHistory?: () => Promise<{ success: boolean }>;
       powerAction: (action: 'lock' | 'sleep' | 'restart' | 'shutdown') => Promise<{ success: boolean; error?: string }>;
       getSystemStats: () => Promise<any>;
-      getGameStats?: (useDxgiFps?: boolean) => Promise<GameTelemetryData>;
+      getGameStats?: (
+        useDxgiFps?: boolean,
+        includeGpu?: boolean,
+        includePing?: boolean
+      ) => Promise<GameTelemetryData>;
+      isOptimusLaptop?: () => Promise<boolean>;
       setGameHudPassthrough?: (enabled: boolean) => Promise<boolean>;
       setGameStealthHidden?: (hidden: boolean) => Promise<boolean>;
       runSpeedTest?: () => Promise<{ success: boolean; downloadMbps: number; uploadMbps: number }>;
@@ -2249,6 +2254,14 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     );
   }, [isSettingsOnlyWindow, gameHudConfig.enabled, gameHudConfig.clickThrough]);
 
+  const [isOptimusLaptop, setIsOptimusLaptop] = useState<boolean>(false);
+  useEffect(() => {
+    if (isSettingsOnlyWindow) return;
+    (window as any).kiboAPI?.isOptimusLaptop?.().then((v: boolean) => {
+      setIsOptimusLaptop(Boolean(v));
+    }).catch(() => {});
+  }, [isSettingsOnlyWindow]);
+
   const shouldPollGameStats =
     !isSettingsOnlyWindow &&
     gameHudConfig.enabled &&
@@ -2259,10 +2272,17 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     const api = (window as any).kiboAPI;
     if (!api?.getGameStats) return;
     let alive = true;
-    const allowDxgiFps = Boolean(gameHudConfig.showFps && (gameHudConfig.useDxgiFps ?? true));
+    // On hybrid Optimus laptops (iGPU-wired panel), avoid DXGI Desktop Duplication by default
+    // so enabling the Game HUD never triggers cross-GPU frame-copy latency unless explicitly turned on.
+    const dxgiAllowed = isOptimusLaptop
+      ? Boolean(gameHudConfig.useDxgiFps && gameHudConfig.dxgiExplicitlyEnabled)
+      : Boolean(gameHudConfig.useDxgiFps ?? true);
+    const allowDxgiFps = Boolean(gameHudConfig.showFps && dxgiAllowed);
+    const wantGpu = Boolean(gameHudConfig.showGpu || gameHudConfig.showVram);
+    const wantPing = Boolean(gameHudConfig.showPing);
     const poll = () => {
       api
-        .getGameStats(allowDxgiFps)
+        .getGameStats(allowDxgiFps, wantGpu, wantPing)
         .then((snap: GameTelemetryData) => {
           if (alive && snap && typeof snap.fps === 'number') {
             setGameStats(snap);
@@ -2271,12 +2291,21 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         .catch(() => {});
     };
     poll();
-    const id = setInterval(poll, 1000);
+    const id = setInterval(poll, 1500);
     return () => {
       alive = false;
       clearInterval(id);
     };
-  }, [shouldPollGameStats, gameHudConfig.showFps, gameHudConfig.useDxgiFps]);
+  }, [
+    shouldPollGameStats,
+    isOptimusLaptop,
+    gameHudConfig.showFps,
+    gameHudConfig.useDxgiFps,
+    gameHudConfig.dxgiExplicitlyEnabled,
+    gameHudConfig.showGpu,
+    gameHudConfig.showVram,
+    gameHudConfig.showPing,
+  ]);
 
   // Live cross-window settings sync (keeps Notch and dedicated Settings window in lockstep)
   useEffect(() => {
@@ -9310,7 +9339,10 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                     <button
                       type="button"
                       onClick={async () => {
-                        const res = await window.kiboAPI?.exportChromeExtension?.({ revealInExplorer: false });
+                        const firstInstall = !chromeExtStatus;
+                        const res = await window.kiboAPI?.exportChromeExtension?.({
+                          revealInExplorer: firstInstall,
+                        });
                         await window.kiboAPI?.openChromeExtensionsPage?.();
                         if (res?.success && res.extDir) {
                           setChromeExtStatus(res.extDir);

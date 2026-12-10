@@ -121,10 +121,13 @@ export function initTauriBridge(): void {
 
     // Native Telemetry, Game Stats HUD, Clipboard & Screen Vision
     getSystemStats: () => invoke('get_system_stats'),
-    getGameStats: (useDxgiFps?: boolean) =>
+    getGameStats: (useDxgiFps?: boolean, includeGpu?: boolean, includePing?: boolean) =>
       invoke('get_game_stats', {
         useDxgiFps: typeof useDxgiFps === 'boolean' ? useDxgiFps : true,
+        includeGpu: typeof includeGpu === 'boolean' ? includeGpu : true,
+        includePing: typeof includePing === 'boolean' ? includePing : true,
       }),
+    isOptimusLaptop: () => invoke<boolean>('is_optimus_laptop'),
     setGameHudPassthrough: (enabled: boolean) =>
       invoke('set_game_hud_passthrough', { enabled: Boolean(enabled) }),
     setGameStealthHidden: (hidden: boolean) =>
@@ -177,8 +180,9 @@ export function initTauriBridge(): void {
     setEmbersCount: () => {},
     syncWattsState: async () => ({ success: true }),
     setWattsCount: () => {},
-    exportChromeExtension: async () => ({ success: false }),
-    openChromeExtensionsPage: () => invoke('open_url', { url: 'chrome://extensions' }),
+    exportChromeExtension: (opts?: { revealInExplorer?: boolean }) =>
+      invoke('export_chrome_extension', { revealInExplorer: Boolean(opts?.revealInExplorer) }),
+    openChromeExtensionsPage: () => invoke('open_chrome_extensions_page'),
     startExtensionDrag: () => {},
     inspectWebsiteDesign: async () => ({ success: false }),
     syncToNotion: async () => ({ success: false }),

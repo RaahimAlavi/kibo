@@ -6,6 +6,7 @@ export interface GameHudConfig {
   enabled: boolean;
   autoHideInGames: boolean;
   useDxgiFps: boolean;
+  dxgiExplicitlyEnabled?: boolean;
   previewOnDesktop: boolean;
   layout: 'notch' | 'top-left' | 'top-right';
   style: 'ghost' | 'stealth' | 'stack';

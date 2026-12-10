@@ -111,36 +111,59 @@ pub fn start_ping_watcher_once() {
 
     std::thread::spawn(|| {
         use std::net::{SocketAddr, TcpStream};
-        // Probe multiple Anycast DNS edges and keep the closest (lowest RTT) route so a single
-        // misrouted carrier hop (e.g. 195ms to 1.1.1.1:443) never skews network latency.
-        // Auto-sleeps with 0% network/CPU usage whenever Game HUD has not polled for >9s.
+        // Probe the 4 Anycast DNS edges ONCE to lock onto the single closest (lowest RTT) edge,
+        // then only send 1 lightweight TCP probe every 6 seconds (and auto-sleep when idle >9s)
+        // so gaming laptops on Wi-Fi experience zero periodic network/airtime jitter spikes.
         let targets: [SocketAddr; 4] = [
             "8.8.8.8:53".parse().unwrap(),
             "1.1.1.1:53".parse().unwrap(),
             "1.0.0.1:53".parse().unwrap(),
             "9.9.9.9:53".parse().unwrap(),
         ];
+        let mut preferred_edge: Option<SocketAddr> = None;
+        let mut last_full_probe = Instant::now() - Duration::from_secs(600);
+
         loop {
             let idle_ms = now_epoch_ms().saturating_sub(PING_LAST_TOUCH_MS.load(Ordering::Relaxed));
             if idle_ms > 9_000 {
                 std::thread::sleep(Duration::from_secs(1));
                 continue;
             }
-            let mut best_ms: Option<i32> = None;
-            for addr in &targets {
+
+            let mut measured_ms: Option<i32> = None;
+            let need_edge_pick = preferred_edge.is_none()
+                || last_full_probe.elapsed() >= Duration::from_secs(300);
+
+            if need_edge_pick {
+                let mut best: Option<(SocketAddr, i32)> = None;
+                for addr in &targets {
+                    let t0 = Instant::now();
+                    if TcpStream::connect_timeout(addr, Duration::from_millis(550)).is_ok() {
+                        let ms = t0.elapsed().as_millis().clamp(1, 999) as i32;
+                        if best.map(|(_, prev)| ms < prev).unwrap_or(true) {
+                            best = Some((*addr, ms));
+                        }
+                    }
+                }
+                if let Some((addr, ms)) = best {
+                    preferred_edge = Some(addr);
+                    measured_ms = Some(ms);
+                    last_full_probe = Instant::now();
+                }
+            } else if let Some(addr) = preferred_edge {
                 let t0 = Instant::now();
-                if TcpStream::connect_timeout(addr, Duration::from_millis(650)).is_ok() {
-                    let ms = t0.elapsed().as_millis().clamp(1, 999) as i32;
-                    best_ms = Some(match best_ms {
-                        Some(prev) => prev.min(ms),
-                        None => ms,
-                    });
+                if TcpStream::connect_timeout(&addr, Duration::from_millis(550)).is_ok() {
+                    measured_ms = Some(t0.elapsed().as_millis().clamp(1, 999) as i32);
+                } else {
+                    // Edge dropped: re-select on next cycle
+                    preferred_edge = None;
                 }
             }
+
             if let Ok(mut slot) = LATEST_PING_MS.lock() {
-                *slot = best_ms;
+                *slot = measured_ms;
             }
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(Duration::from_secs(6));
         }
     });
 }
@@ -166,12 +189,15 @@ pub fn start_nvidia_watcher_once() {
                 continue;
             }
 
+            // Deliberately omit power.draw and clocks.gr and poll at 2s intervals:
+            // on NVIDIA Dynamic Boost / Optimus laptops, 1Hz GPU power polling via NVML/nvidia-smi
+            // causes synchronous kernel driver DPC latency / micro-stutter spikes in games.
             let child = Command::new("nvidia-smi")
                 .args([
-                    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,clocks.gr",
+                    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
                     "--format=csv,noheader,nounits",
                     "-l",
-                    "1",
+                    "2",
                 ])
                 .creation_flags(CREATE_NO_WINDOW)
                 .stdout(Stdio::piped())
@@ -193,8 +219,6 @@ pub fn start_nvidia_watcher_once() {
                         let used = parts[2].parse::<f64>().unwrap_or(0.0) / 1024.0;
                         let total = parts[3].parse::<f64>().unwrap_or(8192.0) / 1024.0;
                         let temp = parts.get(4).and_then(|s| s.parse::<f64>().ok()).map(|v| v.round() as i32);
-                        let power = parts.get(5).and_then(|s| s.parse::<f64>().ok()).map(|v| v.round() as i32);
-                        let clock = parts.get(6).and_then(|s| s.parse::<f64>().ok()).map(|v| v.round() as i32);
                         if let Ok(mut slot) = LATEST_GPU.lock() {
                             *slot = Some(GpuStats {
                                 name,
@@ -202,8 +226,8 @@ pub fn start_nvidia_watcher_once() {
                                 vram_used: format!("{:.1}", used),
                                 vram_total: format!("{:.1}", total),
                                 temp_c: temp,
-                                power_w: power,
-                                clock_mhz: clock,
+                                power_w: None,
+                                clock_mhz: None,
                             });
                         }
                     }
@@ -225,9 +249,15 @@ pub fn start_nvidia_watcher_once() {
 pub fn get_game_stats_snapshot(
     dwm_sample: Option<(u64, f64, f64)>,
     dxgi_fps: Option<(i32, i32, f64)>,
+    include_gpu: bool,
+    include_ping: bool,
 ) -> GameTelemetrySnapshot {
-    start_nvidia_watcher_once();
-    start_ping_watcher_once();
+    if include_gpu {
+        start_nvidia_watcher_once();
+    }
+    if include_ping {
+        start_ping_watcher_once();
+    }
 
     let (cpu_pct, used_mem, total_mem, mem_pct) = {
         let mut guard = SYS_STATE.lock().unwrap();
