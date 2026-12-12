@@ -325,11 +325,11 @@ export const GEMINI_TOOLS = [
             },
             recipientOrChannel: {
               type: 'STRING',
-              description: 'Channel name (e.g. "general", "#announcements") or person/username for Slack DM',
+              description: 'ONLY the clean channel name (e.g. "general", "announcements") or person/username for Slack DM. If reading from a Discord window title like "#general | My Server - Discord", extract ONLY "general" here and put "My Server" in serverName.',
             },
             serverName: {
               type: 'STRING',
-              description: 'Optional Discord server/guild name when sending to a Discord channel',
+              description: 'Optional Discord server/guild name ONLY (e.g. "My Server", without the channel name or "- Discord") when sending to a Discord channel',
             },
             message: {
               type: 'STRING',

@@ -498,6 +498,7 @@ async fn execute_tool_with_account(
     let payload = json!({
         "connected_account_id": acct.id,
         "user_id": acct.user_id,
+        "version": "latest",
         "arguments": arguments,
     });
 
@@ -1131,37 +1132,104 @@ pub async fn send_chat_message(
             });
         };
 
-        let srv_norm = server_name.as_deref().map(norm_name).unwrap_or_default();
+        // Handle Discord window-title targets like "#general | Halal Habibi (Halal Server) - Discord"
+        let (parsed_target, parsed_server) = if let Some((left, right)) = target.split_once('|') {
+            let clean_ch = left.trim().to_string();
+            let clean_srv = right
+                .trim()
+                .trim_end_matches("- Discord")
+                .trim_end_matches("Discord")
+                .trim()
+                .to_string();
+            let srv = server_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| if clean_srv.is_empty() { None } else { Some(clean_srv) });
+            (clean_ch, srv)
+        } else {
+            (target.trim().to_string(), server_name.clone())
+        };
+
+        let ch_norm = norm_name(&parsed_target);
+        let ch_alnum: String = ch_norm.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let srv_norm = parsed_server.as_deref().map(norm_name).unwrap_or_default();
         let mut channel_id: Option<String> = None;
-        let mut resolved_label = target.clone();
+        let mut resolved_label = parsed_target.clone();
+        let mut discovered_channels: Vec<String> = Vec::new();
+        let mut discovered_guild_names: Vec<String> = Vec::new();
 
         // If target is already a numeric Discord snowflake ID, use it directly
-        if target.trim().len() >= 16 && target.trim().chars().all(|c| c.is_ascii_digit()) {
-            channel_id = Some(target.trim().to_string());
+        if parsed_target.len() >= 16 && parsed_target.chars().all(|c| c.is_ascii_digit()) {
+            channel_id = Some(parsed_target.clone());
         } else {
-            let guilds_res = execute_tool_with_account(
+            let mut guilds: Vec<(String, String)> = Vec::new();
+
+            // 1. Primary: DISCORDBOT_GET_CONNECTED_GUILD (official v3 endpoint for the installed bot's server)
+            let conn_guild_res = execute_tool_with_account(
                 &client,
                 &api_key,
-                "DISCORDBOT_LIST_MY_GUILDS",
+                "DISCORDBOT_GET_CONNECTED_GUILD",
                 &acct,
                 json!({}),
             )
             .await;
-            let guilds = guilds_res
-                .pointer("/data")
-                .and_then(|d| d.as_array().or_else(|| d.get("guilds").and_then(|g| g.as_array())))
-                .cloned()
-                .unwrap_or_default();
+            if let Some(d) = conn_guild_res.get("data") {
+                let gid = d
+                    .get("id")
+                    .or_else(|| d.pointer("/guild/id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let gname = d
+                    .get("name")
+                    .or_else(|| d.pointer("/guild/name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Discord Server");
+                if !gid.is_empty() {
+                    guilds.push((gid.to_string(), gname.to_string()));
+                }
+            }
 
-            for g in guilds {
-                let gid = g.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-                let gname = g.get("name").and_then(|v| v.as_str()).unwrap_or_default();
-                if gid.is_empty() {
-                    continue;
+            // 2. Fallback: DISCORD_LIST_MY_GUILDS via linked personal Discord account (data.details array)
+            if let Some(ref u_acct) = user_acct {
+                let user_guilds_res = execute_tool_with_account(
+                    &client,
+                    &api_key,
+                    "DISCORD_LIST_MY_GUILDS",
+                    u_acct,
+                    json!({}),
+                )
+                .await;
+                let extra = user_guilds_res
+                    .pointer("/data/details")
+                    .or_else(|| user_guilds_res.pointer("/data/guilds"))
+                    .or_else(|| user_guilds_res.pointer("/data"))
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                for g in extra {
+                    let gid = g.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                    let gname = g.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+                    if !gid.is_empty() && !guilds.iter().any(|(id, _)| id == gid) {
+                        guilds.push((gid.to_string(), gname.to_string()));
+                    }
                 }
-                if !srv_norm.is_empty() && !norm_name(gname).contains(&srv_norm) {
-                    continue;
-                }
+            }
+
+            // Prioritize guilds whose name matches srv_norm (if given), then fall back to all bot guilds
+            if !srv_norm.is_empty() {
+                guilds.sort_by_key(|(_, name)| {
+                    let gn = norm_name(name);
+                    if gn == srv_norm {
+                        0
+                    } else if gn.contains(&srv_norm) || srv_norm.contains(&gn) {
+                        1
+                    } else {
+                        2
+                    }
+                });
+            }
+
+            for (gid, gname) in guilds {
                 let chs_res = execute_tool_with_account(
                     &client,
                     &api_key,
@@ -1170,30 +1238,91 @@ pub async fn send_chat_message(
                     json!({ "guild_id": gid }),
                 )
                 .await;
+                if !chs_res.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    continue;
+                }
                 let chs = chs_res
-                    .pointer("/data")
-                    .and_then(|d| d.as_array().or_else(|| d.get("channels").and_then(|c| c.as_array())))
+                    .pointer("/data/channels")
+                    .or_else(|| chs_res.pointer("/data/details"))
+                    .or_else(|| chs_res.pointer("/data"))
+                    .and_then(|v| v.as_array())
                     .cloned()
                     .unwrap_or_default();
-                for ch in chs {
-                    let cid = ch.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-                    let cname = ch.get("name").and_then(|v| v.as_str()).unwrap_or_default();
-                    if !cid.is_empty() && norm_name(cname) == target_norm {
-                        channel_id = Some(cid.to_string());
+                if chs.is_empty() {
+                    continue;
+                }
+                discovered_guild_names.push(gname.clone());
+
+                // Only match text-capable channels (0=text, 5=announcement, 10/11/12=threads), never categories (4) or voice (2)
+                let text_chs: Vec<(String, String)> = chs
+                    .iter()
+                    .filter_map(|ch| {
+                        let ctype = ch.get("type").and_then(|v| v.as_i64()).unwrap_or(0);
+                        if !matches!(ctype, 0 | 5 | 10 | 11 | 12) {
+                            return None;
+                        }
+                        let cid = ch.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                        let cname = ch.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+                        if cid.is_empty() || cname.is_empty() {
+                            return None;
+                        }
+                        Some((cid.to_string(), cname.to_string()))
+                    })
+                    .collect();
+
+                for (_, cname) in &text_chs {
+                    if discovered_channels.len() < 12 {
+                        discovered_channels.push(format!("#{}", cname));
+                    }
+                }
+
+                // Pass 1: exact normalized match
+                if let Some((cid, cname)) = text_chs.iter().find(|(_, cname)| norm_name(cname) == ch_norm) {
+                    channel_id = Some(cid.clone());
+                    resolved_label = format!("#{} in {}", cname, gname);
+                    break;
+                }
+                // Pass 2: alphanumeric-only match (handles symbol/prefix characters in channel names)
+                if !ch_alnum.is_empty() {
+                    if let Some((cid, cname)) = text_chs.iter().find(|(_, cname)| {
+                        let a: String = norm_name(cname)
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric())
+                            .collect();
+                        a == ch_alnum
+                    }) {
+                        channel_id = Some(cid.clone());
                         resolved_label = format!("#{} in {}", cname, gname);
                         break;
                     }
                 }
-                if channel_id.is_some() {
-                    break;
+                // Pass 3: substring match
+                if !ch_norm.is_empty() {
+                    if let Some((cid, cname)) = text_chs
+                        .iter()
+                        .find(|(_, cname)| norm_name(cname).contains(&ch_norm))
+                    {
+                        channel_id = Some(cid.clone());
+                        resolved_label = format!("#{} in {}", cname, gname);
+                        break;
+                    }
                 }
             }
         }
 
         let Some(cid) = channel_id else {
+            let hint = if !discovered_channels.is_empty() {
+                format!(
+                    " Available channels in {}: {}.",
+                    discovered_guild_names.join(", "),
+                    discovered_channels.join(", ")
+                )
+            } else {
+                " Make sure Discord Bot is connected in Apps + and invited to your server with View Channels & Send Messages permission.".to_string()
+            };
             return json!({
                 "success": false,
-                "error": format!("Could not find channel \"{}\" in your Discord Bot's servers. Make sure the bot is invited to that server with Read/Send Messages permission.", target)
+                "error": format!("Could not find channel \"{}\" on Discord.{}", parsed_target, hint)
             });
         };
 
