@@ -11,6 +11,20 @@ export interface ElevenLabsVoiceOption {
 
 export const ELEVENLABS_VOICES: ElevenLabsVoiceOption[] = [
   {
+    id: 'gJx1vCzNCD1EQHT212Ls',
+    name: 'Ava',
+    gender: 'female',
+    preview: 'Eager, helpful, and understanding',
+    description: 'Clear, helpful American voice tailored for AI companions',
+  },
+  {
+    id: '4NejU5DwQjevnR6mh3mb',
+    name: 'Ivanna',
+    gender: 'female',
+    preview: 'Expressive, articulate, and bold',
+    description: 'Youthful, natural, conversational American female voice',
+  },
+  {
     id: 'EXAVITQu4vr4xnSDxMaL',
     name: 'Sarah',
     gender: 'female',
@@ -69,7 +83,9 @@ export const ELEVENLABS_VOICES: ElevenLabsVoiceOption[] = [
 ];
 
 export const ELEVENLABS_VOICE_MAP: Record<string, string> = {
-  // ElevenLabs Verified Free Premade Voice Names
+  // ElevenLabs Verified Voices
+  Ava: 'gJx1vCzNCD1EQHT212Ls',
+  Ivanna: '4NejU5DwQjevnR6mh3mb',
   Sarah: 'EXAVITQu4vr4xnSDxMaL',
   Alice: 'Xb7hH8MSUJpSbSDYk0k2',
   Lily: 'pFZP5JQG7iQjIQuC4Bku',
@@ -80,6 +96,8 @@ export const ELEVENLABS_VOICE_MAP: Record<string, string> = {
   Brian: 'nPczCjzI2devNBz1zQrb',
 
   // Loadout Card ID Mappings
+  voice_ava: 'gJx1vCzNCD1EQHT212Ls',
+  voice_ivanna: '4NejU5DwQjevnR6mh3mb',
   voice_sarah: 'EXAVITQu4vr4xnSDxMaL',
   voice_alice: 'Xb7hH8MSUJpSbSDYk0k2',
   voice_lily: 'pFZP5JQG7iQjIQuC4Bku',

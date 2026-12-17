@@ -7,6 +7,8 @@ export type KiboVoiceName =
   | 'Fenrir'
   | 'Puck'
   | 'Kore'
+  | 'Ava'
+  | 'Ivanna'
   | 'Sarah'
   | 'Alice'
   | 'Lily'

@@ -39,6 +39,8 @@ const DEFAULT_SHORTCUTS: ShortcutsConfigState = {
 };
 
 const VOICE_OPTIONS = [
+  { value: 'voice_ava', label: 'Ava', sublabel: 'Helpful & Warm', group: 'ElevenLabs AI Voices' },
+  { value: 'voice_ivanna', label: 'Ivanna', sublabel: 'Expressive & Bold', group: 'ElevenLabs AI Voices' },
   { value: 'voice_sarah', label: 'Sarah', sublabel: 'Natural & Soft', group: 'ElevenLabs AI Voices' },
   { value: 'voice_alice', label: 'Alice', sublabel: 'Clear & Articulate', group: 'ElevenLabs AI Voices' },
   { value: 'voice_lily', label: 'Lily', sublabel: 'Velvety & Expressive', group: 'ElevenLabs AI Voices' },
@@ -55,6 +57,8 @@ const VOICE_OPTIONS = [
 ];
 
 const VOICE_ID_TO_NAME: Record<string, KiboVoiceName> = {
+  voice_ava: 'Ava',
+  voice_ivanna: 'Ivanna',
   voice_sarah: 'Sarah',
   voice_alice: 'Alice',
   voice_lily: 'Lily',
@@ -73,6 +77,8 @@ const VOICE_ID_TO_NAME: Record<string, KiboVoiceName> = {
 };
 
 const NAME_TO_VOICE_ID: Record<string, string> = {
+  Ava: 'voice_ava',
+  Ivanna: 'voice_ivanna',
   Sarah: 'voice_sarah',
   Alice: 'voice_alice',
   Lily: 'voice_lily',

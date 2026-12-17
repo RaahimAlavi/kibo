@@ -183,13 +183,15 @@ pub async fn elevenlabs_speak(opts: ElevenLabsRequest) -> Option<Vec<u8>> {
     if let Some(bytes) = call_rest(voice_id.clone(), model_id.clone()).await {
         return Some(bytes);
     }
+    if model_id != "eleven_flash_v2_5" {
+        if let Some(bytes) = call_rest(voice_id.clone(), "eleven_flash_v2_5".into()).await {
+            return Some(bytes);
+        }
+    }
     if voice_id != "EXAVITQu4vr4xnSDxMaL" {
         if let Some(bytes) = call_rest("EXAVITQu4vr4xnSDxMaL".into(), "eleven_turbo_v2_5".into()).await {
             return Some(bytes);
         }
-    }
-    if model_id != "eleven_flash_v2_5" {
-        return call_rest(voice_id, "eleven_flash_v2_5".into()).await;
     }
     None
 }

@@ -1322,6 +1322,24 @@ const LOADOUT_CARDS: LoadoutCardItem[] = [
     iconKind: 'wave',
   },
   {
+    id: 'voice_ava',
+    slot: 'Voice',
+    name: 'Ava',
+    description: 'ElevenLabs AI - Eager, helpful, and understanding companion voice',
+    cost: 0,
+    cardTint: 'linear-gradient(165deg, #3D5A73 0%, #2C4154 60%, #1E2C3A 100%)',
+    iconKind: 'wave',
+  },
+  {
+    id: 'voice_ivanna',
+    slot: 'Voice',
+    name: 'Ivanna',
+    description: 'ElevenLabs AI - Expressive, articulate, and bold American voice',
+    cost: 0,
+    cardTint: 'linear-gradient(165deg, #5C3D58 0%, #442C41 60%, #2F1E2D 100%)',
+    iconKind: 'wave',
+  },
+  {
     id: 'voice_sarah',
     slot: 'Voice',
     name: 'Sarah',
@@ -1944,6 +1962,8 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         localStorage.setItem('kibo_equipped_cards', JSON.stringify(stored.kibo_equipped_cards));
       } else if (stored.kibo_voice_name) {
         const revMap: Record<string, string> = {
+          Ava: 'voice_ava',
+          Ivanna: 'voice_ivanna',
           Sarah: 'voice_sarah',
           Alice: 'voice_alice',
           Lily: 'voice_lily',
@@ -2525,6 +2545,8 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       ? JSON.parse(saved)
       : [
           'soul_kibo_mk1',
+          'voice_ava',
+          'voice_ivanna',
           'voice_sarah',
           'voice_alice',
           'voice_lily',
@@ -2541,7 +2563,11 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     const saved = localStorage.getItem('kibo_equipped_cards');
     const savedVoice = localStorage.getItem('kibo_voice_name');
     const defaultVoiceCard =
-      savedVoice === 'Sarah'
+      savedVoice === 'Ava'
+        ? 'voice_ava'
+        : savedVoice === 'Ivanna'
+        ? 'voice_ivanna'
+        : savedVoice === 'Sarah'
         ? 'voice_sarah'
         : savedVoice === 'Alice' || savedVoice === 'Charlotte'
         ? 'voice_alice'
@@ -13910,6 +13936,8 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                                   value={equippedCards.Voice || 'voice_sarah'}
                                   width={205}
                                   options={[
+                                    { value: 'voice_ava', label: 'Ava', sublabel: 'Helpful & Warm', group: 'ElevenLabs AI Voices' },
+                                    { value: 'voice_ivanna', label: 'Ivanna', sublabel: 'Expressive & Bold', group: 'ElevenLabs AI Voices' },
                                     { value: 'voice_sarah', label: 'Sarah', sublabel: 'Natural & Soft', group: 'ElevenLabs AI Voices' },
                                     { value: 'voice_alice', label: 'Alice', sublabel: 'Clear & Articulate', group: 'ElevenLabs AI Voices' },
                                     { value: 'voice_lily', label: 'Lily', sublabel: 'Velvety & Expressive', group: 'ElevenLabs AI Voices' },
@@ -13926,6 +13954,8 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                                   ]}
                                   onChange={(val) => {
                                     const voiceNameMap: Record<string, KiboVoiceName> = {
+                                      voice_ava: 'Ava',
+                                      voice_ivanna: 'Ivanna',
                                       voice_sarah: 'Sarah',
                                       voice_alice: 'Alice',
                                       voice_lily: 'Lily',
@@ -13957,6 +13987,8 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                                   }}
                                   onPreview={(val) => {
                                     const voiceNameMap: Record<string, KiboVoiceName> = {
+                                      voice_ava: 'Ava',
+                                      voice_ivanna: 'Ivanna',
                                       voice_sarah: 'Sarah',
                                       voice_alice: 'Alice',
                                       voice_lily: 'Lily',
