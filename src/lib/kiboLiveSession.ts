@@ -246,6 +246,26 @@ function buildLiveToolDeclarations() {
           },
         },
         {
+          name: 'manage_window',
+          description:
+            'Minimize, maximize, or restore a desktop window (or minimize all windows to show desktop). ALWAYS use this for minimize/maximize/restore instead of clicking titlebar icons or pressing Win+Down.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              action: {
+                type: 'STRING',
+                enum: ['minimize', 'maximize', 'restore', 'minimize_all'],
+                description: 'Window action to perform',
+              },
+              appName: {
+                type: 'STRING',
+                description: 'App name (e.g. "discord", "chrome", "paint"), "active" for the front window, or "all" for minimize_all',
+              },
+            },
+            required: ['action'],
+          },
+        },
+        {
           name: 'click_on_screen',
           description:
             'Click, double-click, or right-click a visible UI element in Co-Pilot mode. ALWAYS pass both target label AND visual xNorm/yNorm (0-1000) for the exact element inside the intended window so duplicate desktop icons are never clicked by mistake.',
@@ -767,6 +787,7 @@ export class KiboLiveSession {
       `4. In Co-Pilot mode, execute PC actions right away:`,
       `   - Open app or URL -> ALWAYS call open_app_or_url(target) whenever the user says "open <app>" or "launch <app>" - NEVER just reply "it's already open" because of a taskbar icon or older screen frame! open_app_or_url automatically restores minimized windows or launches the app fresh.`,
       `   - Close app/window -> close_app(appName) (NEVER Alt+F4). Pass "active" to close the front window, or the app name like "chrome", "notepad", "discord", "paint".`,
+      `   - Minimize / maximize / restore window -> ALWAYS use manage_window(action, appName) (NEVER click tiny titlebar icons or press Win+Down!). Use action="minimize_all" for "minimize everything" / "show desktop".`,
       `   - Switch open window -> switch_window(appName).`,
       `   - Click/type/scroll/drag/shortcut -> click_on_screen (ALWAYS pass visual xNorm & yNorm 0-1000!) / type_on_screen / scroll_screen / drag_mouse / press_shortcut.`,
       `   - Draw in Paint/Figma/whiteboard -> draw_strokes (use preset: "house"|"smiley"|"cat"|"car"|"tree"|"sun"|"flower"|"stickman"|"rocket"|"heart"|"star"|"crown"|"mountain"|"fish"|"robot" with cx/cy inside the white canvas, or pass explicit points/coordinates for custom sketches).`,
@@ -1437,9 +1458,45 @@ export class KiboLiveSession {
       if (!appName) return { ok: false, error: 'Missing appName' };
       const res = await api?.switchWindow?.(appName);
       if (res?.success) {
-        this.setActionToast(`Switched to ${appName}`, 2800);
+        this.setActionToast(`Switched to ${res.focused || appName}`, 2800);
+        return { ok: true, success: true, focused: res.focused || appName };
       }
-      return res || { ok: false, error: 'switchWindow unavailable' };
+      const errMsg = res?.error || `Could not find open window "${appName}".`;
+      this.setActionToast(`Could not switch to ${appName}`, 2600);
+      return {
+        ok: false,
+        success: false,
+        error: errMsg,
+        instruction: 'Do NOT claim you switched to it. Tell the user it is not currently open.',
+      };
+    }
+
+    if (name === 'manage_window') {
+      const action = String(args.action || 'minimize').trim().toLowerCase();
+      const appName = String(args.appName || 'active').trim();
+      const res = await api?.manageWindow?.(appName, action);
+      if (res?.success) {
+        const verb =
+          action === 'minimize_all'
+            ? 'Minimized'
+            : action === 'minimize'
+            ? 'Minimized'
+            : action === 'maximize'
+            ? 'Maximized'
+            : 'Restored';
+        const label = res.window || appName;
+        this.setActionToast(`${verb} ${label}`, 2600);
+        return { ok: true, success: true, verified: true, action, window: label };
+      }
+      const errMsg = res?.error || `Could not ${action} "${appName}".`;
+      this.setActionToast(`Could not ${action} ${appName}`, 3000);
+      return {
+        ok: false,
+        success: false,
+        verified: false,
+        error: errMsg,
+        instruction: `Do NOT claim you ${action}d it. Tell the user briefly why it failed.`,
+      };
     }
 
     if (name === 'control_media') {
@@ -1995,6 +2052,16 @@ export class KiboLiveSession {
       if (/alt\s*\+\s*f4/i.test(keys)) {
         const res = await api?.closeApp?.('active');
         if (res?.success) this.setActionToast(`Closed ${res.closed || 'window'}`, 2800);
+        return res || { ok: false };
+      }
+      if (/^(?:win|super|meta)\s*\+\s*(?:d|m)$/i.test(keys)) {
+        const res = await api?.manageWindow?.('all', 'minimize_all');
+        if (res?.success) this.setActionToast(`Minimized ${res.window || 'all windows'}`, 2600);
+        return res || { ok: false };
+      }
+      if (/^(?:win|super|meta)\s*\+\s*down$/i.test(keys)) {
+        const res = await api?.manageWindow?.('active', 'minimize');
+        if (res?.success) this.setActionToast(`Minimized ${res.window || 'window'}`, 2600);
         return res || { ok: false };
       }
       const res = await api?.executeUIAction?.({

@@ -64,11 +64,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetCursorPos, SetForegroundWindow,
     SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST,
-    HWND_TOPMOST, SC_CLOSE, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
-    SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WM_CLOSE, WM_SYSCOMMAND, WS_CAPTION,
-    WS_EX_TOOLWINDOW,
+    HWND_TOPMOST, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPIF_SENDCHANGE,
+    SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SW_SHOWNOACTIVATE, WM_CLOSE, WM_SYSCOMMAND, WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1713,6 +1713,144 @@ pub fn focus_window_by_name(query: &str) -> Result<String, String> {
     let hwnd = HWND(target.hwnd as *mut std::ffi::c_void);
     force_bring_window_to_front(hwnd);
     Ok(target.title)
+}
+
+/// Reliably minimizes, maximizes, restores, or minimizes-all real desktop windows (never touches Kibo/shell)
+/// and verifies that minimize actually took effect.
+pub fn manage_window_state(query: &str, action: &str, fallback_hwnd: isize) -> Result<String, String> {
+    let act = action.trim().to_lowercase();
+    let q = query.trim().to_lowercase();
+    let wins = list_visible_windows();
+
+    let is_all = act == "minimize_all"
+        || (act == "minimize" && matches!(q.as_str(), "all" | "everything" | "all windows" | "desktop"));
+
+    if is_all {
+        let mut count = 0usize;
+        for w in wins.iter().filter(|w| !w.minimized) {
+            let hwnd = HWND(w.hwnd as *mut std::ffi::c_void);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                if !IsIconic(hwnd).as_bool() {
+                    let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+                }
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return Err("No open windows to minimize.".into());
+        }
+        return Ok(format!("{} windows", count));
+    }
+
+    let is_active_alias = q.is_empty()
+        || matches!(
+            q.as_str(),
+            "active"
+                | "active window"
+                | "current"
+                | "current window"
+                | "current app"
+                | "this"
+                | "this window"
+                | "this app"
+                | "it"
+                | "that"
+                | "that window"
+                | "window"
+                | "front"
+                | "front window"
+                | "focused"
+                | "focused window"
+        );
+
+    let targets: Vec<&EnumWinEntry> = if is_active_alias {
+        let fg = get_foreground_info();
+        if fg.hwnd_raw != 0 && !is_shell_or_desktop_window(&fg.proc_name, &fg.class_name) {
+            if let Some(entry) = wins.iter().find(|w| w.hwnd == fg.hwnd_raw) {
+                vec![entry]
+            } else {
+                wins.iter().find(|w| !w.minimized).into_iter().collect()
+            }
+        } else if fallback_hwnd != 0 {
+            if let Some(entry) = wins.iter().find(|w| w.hwnd == fallback_hwnd && !w.minimized) {
+                vec![entry]
+            } else {
+                wins.iter().find(|w| !w.minimized).into_iter().collect()
+            }
+        } else {
+            wins.iter().find(|w| !w.minimized).into_iter().collect()
+        }
+    } else {
+        let tokens = normalize_app_aliases(query);
+        wins.iter()
+            .filter(|w| {
+                let pl = w.proc_name.to_lowercase();
+                let tl = w.title.to_lowercase();
+                tokens
+                    .iter()
+                    .any(|tok| !tok.is_empty() && (pl == *tok || pl.contains(tok) || tl.contains(tok)))
+            })
+            .collect()
+    };
+
+    if targets.is_empty() {
+        return Err(format!(
+            "Could not find an open window matching \"{}\".",
+            if query.trim().is_empty() { "active" } else { query }
+        ));
+    }
+
+    let first_title = targets[0].title.clone();
+
+    match act.as_str() {
+        "minimize" => {
+            for w in &targets {
+                let hwnd = HWND(w.hwnd as *mut std::ffi::c_void);
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+                }
+            }
+            for _ in 0..6 {
+                std::thread::sleep(Duration::from_millis(45));
+                let any_visible_unminimized = targets.iter().any(|w| {
+                    let hwnd = HWND(w.hwnd as *mut std::ffi::c_void);
+                    unsafe {
+                        IsWindow(hwnd).as_bool()
+                            && IsWindowVisible(hwnd).as_bool()
+                            && !IsIconic(hwnd).as_bool()
+                    }
+                });
+                if !any_visible_unminimized {
+                    return Ok(first_title);
+                }
+            }
+            Err(format!(
+                "Windows blocked minimizing \"{}\" (it may require Administrator permissions).",
+                first_title
+            ))
+        }
+        "maximize" => {
+            let hwnd = HWND(targets[0].hwnd as *mut std::ffi::c_void);
+            force_bring_window_to_front(hwnd);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_MAXIMIZE as usize), LPARAM(0));
+            }
+            Ok(first_title)
+        }
+        "restore" | "unmaximize" => {
+            let hwnd = HWND(targets[0].hwnd as *mut std::ffi::c_void);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+            }
+            force_bring_window_to_front(hwnd);
+            Ok(first_title)
+        }
+        _ => Err(format!("Unsupported window action \"{}\"", action)),
+    }
 }
 
 fn close_matched_windows_verified(targets: &[EnumWinEntry]) -> Result<String, String> {

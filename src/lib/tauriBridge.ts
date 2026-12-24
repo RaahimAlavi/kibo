@@ -155,6 +155,7 @@ export function initTauriBridge(): void {
     openApp: (appName: string) => invoke('open_app', { appName }),
     closeApp: (appName: string) => invoke('close_app', { appName }),
     switchWindow: (appName: string) => invoke('switch_window', { appName }),
+    manageWindow: (appName: string, action: string) => invoke('manage_window', { appName, action }),
     getInstalledApps: () => invoke('get_installed_apps'),
     openUrl: (url: string) => invoke('open_url', { url }),
     typeText: (text: string) => invoke('type_text', { text }),

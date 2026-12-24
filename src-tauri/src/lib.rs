@@ -1066,6 +1066,18 @@ fn switch_window(app_name: String) -> Value {
 }
 
 #[tauri::command]
+fn manage_window(app_name: String, action: String) -> Value {
+    let fallback_hwnd = LAST_NON_KIBO_WINDOW
+        .lock()
+        .map(|g| g.2)
+        .unwrap_or(0);
+    match win32::manage_window_state(&app_name, &action, fallback_hwnd) {
+        Ok(target) => json!({ "success": true, "window": target, "action": action }),
+        Err(e) => json!({ "success": false, "error": e }),
+    }
+}
+
+#[tauri::command]
 async fn get_installed_apps() -> Vec<Value> {
     tokio::task::spawn_blocking(services::get_installed_apps)
         .await
@@ -2262,6 +2274,7 @@ pub fn run() {
             open_app,
             close_app,
             switch_window,
+            manage_window,
             get_installed_apps,
             open_url,
             export_chrome_extension,
