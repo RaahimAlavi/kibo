@@ -612,11 +612,7 @@ pub fn open_url_or_path(target: &str) -> bool {
     if low.starts_with("chrome://") || low.starts_with("edge://") || low.starts_with("brave://") {
         return open_chrome_internal_url(trimmed);
     }
-    Command::new("cmd")
-        .args(["/C", "start", "", trimmed])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .is_ok()
+    crate::win32::shell_open(trimmed)
 }
 
 pub fn show_item_in_folder(file_path: &str) -> Value {
@@ -637,58 +633,179 @@ pub fn filter_existing_files(paths: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-pub fn open_application(app_name: &str) -> Value {
-    let q = app_name.trim();
-    if q.is_empty() {
-        return json!({ "success": false, "error": "Empty app name" });
+fn find_installed_shortcut(query: &str) -> Option<PathBuf> {
+    let q_low = query.trim().to_lowercase();
+    if q_low.len() < 2 {
+        return None;
     }
-    let low = q.to_lowercase();
-
-    // Direct URL or existing path
-    if low.starts_with("http://") || low.starts_with("https://") || Path::new(q).exists() {
-        let ok = open_url_or_path(q);
-        return json!({ "success": ok, "app": q });
+    let mut dirs_to_scan: Vec<PathBuf> = Vec::new();
+    if let Some(d) = dirs::desktop_dir() {
+        dirs_to_scan.push(d);
     }
+    dirs_to_scan.push(PathBuf::from(r"C:\Users\Public\Desktop"));
+    if let Some(d) = dirs::data_dir() {
+        dirs_to_scan.push(d.join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    dirs_to_scan.push(PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs"));
 
-    // Known fast Windows apps & URI protocols
-    let direct_target: Option<&str> = match low.as_str() {
-        "spotify" => Some("spotify:"),
-        "chrome" | "google chrome" => Some("chrome"),
-        "edge" | "microsoft edge" => Some("msedge"),
-        "notepad" => Some("notepad"),
-        "calculator" | "calc" => Some("calc"),
-        "paint" => Some("mspaint"),
-        "terminal" | "wt" => Some("wt"),
-        "cmd" | "command prompt" => Some("cmd"),
-        "explorer" | "file explorer" => Some("explorer"),
-        "settings" | "windows settings" => Some("ms-settings:"),
-        "vscode" | "vs code" | "visual studio code" | "code" => Some("code"),
-        "discord" => Some("discord:"),
-        "steam" => Some("steam://open/main"),
-        "whatsapp" => Some("whatsapp:"),
-        "youtube" => Some("https://www.youtube.com"),
-        "gmail" => Some("https://mail.google.com"),
-        "github" => Some("https://github.com"),
-        "notion" => Some("https://www.notion.so"),
-        "figma" => Some("https://www.figma.com"),
-        _ => None,
-    };
+    let mut exact: Option<PathBuf> = None;
+    let mut partial: Option<PathBuf> = None;
 
-    if let Some(t) = direct_target {
-        if open_url_or_path(t) {
-            return json!({ "success": true, "app": q });
+    fn walk(dir: &Path, depth: usize, q_low: &str, exact: &mut Option<PathBuf>, partial: &mut Option<PathBuf>) {
+        if depth > 3 || exact.is_some() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if exact.is_some() {
+                return;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, depth + 1, q_low, exact, partial);
+            } else {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_lowercase())
+                    .unwrap_or_default();
+                if ext != "lnk" && ext != "url" {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    let s_low = stem.to_lowercase();
+                    if s_low.contains("uninstall") || s_low.contains("readme") || s_low.contains("help") {
+                        continue;
+                    }
+                    if s_low == q_low {
+                        *exact = Some(path);
+                        return;
+                    }
+                    if partial.is_none() && (s_low.contains(q_low) || (q_low.len() >= 4 && q_low.contains(&s_low) && s_low.len() >= 3)) {
+                        *partial = Some(path);
+                    }
+                }
+            }
         }
     }
 
-    // Search Desktop, Documents, Downloads for matching file
-    if let Some(found) = find_user_file_by_name(q) {
+    for dir in dirs_to_scan {
+        walk(&dir, 0, &q_low, &mut exact, &mut partial);
+        if exact.is_some() {
+            break;
+        }
+    }
+    exact.or(partial)
+}
+
+pub fn open_application(app_name: &str) -> Value {
+    let raw = app_name.trim();
+    if raw.is_empty() {
+        return json!({ "success": false, "error": "Empty app name" });
+    }
+    let raw_low = raw.to_lowercase();
+
+    // 1. Direct URL or existing local file/folder path
+    if raw_low.starts_with("http://") || raw_low.starts_with("https://") || Path::new(raw).exists() {
+        let ok = open_url_or_path(raw);
+        return json!({ "success": ok, "app": raw });
+    }
+
+    let clean = raw_low
+        .trim_start_matches("the ")
+        .trim_end_matches(" application")
+        .trim_end_matches(" app")
+        .trim_end_matches(" program")
+        .trim()
+        .to_string();
+
+    // 2. If a window for this app is already open (minimized or behind another window), restore & focus it!
+    if !matches!(clean.as_str(), "youtube" | "gmail" | "github" | "notion" | "figma" | "chatgpt" | "claude" | "reddit" | "twitch") {
+        if let Ok(title) = crate::win32::focus_window_by_name(&clean) {
+            return json!({ "success": true, "app": title, "focused": true });
+        }
+    }
+
+    // 3. Known Windows apps, execution aliases, and URI protocols
+    let direct_targets: Vec<&str> = match clean.as_str() {
+        "paint" | "ms paint" | "microsoft paint" | "mspaint" => vec!["mspaint.exe", "mspaint"],
+        "notepad" => vec!["notepad.exe", "notepad"],
+        "calculator" | "calc" => vec!["calc.exe", "calculator:"],
+        "task manager" | "taskmgr" | "taskmanager" => vec!["taskmgr.exe", "taskmgr"],
+        "chrome" | "google chrome" => vec![
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            "chrome",
+        ],
+        "edge" | "microsoft edge" => vec!["msedge", "msedge.exe"],
+        "brave" | "brave browser" => vec![
+            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+            "brave",
+        ],
+        "firefox" | "mozilla firefox" => vec![
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            "firefox",
+        ],
+        "opera" | "opera gx" => vec!["opera"],
+        "terminal" | "windows terminal" | "wt" => vec!["wt.exe", "powershell.exe"],
+        "powershell" => vec!["powershell.exe"],
+        "cmd" | "command prompt" => vec!["cmd.exe"],
+        "explorer" | "file explorer" | "files" => vec!["explorer.exe"],
+        "settings" | "windows settings" => vec!["ms-settings:"],
+        "snipping tool" | "snip" => vec!["ms-screenclip:", "SnippingTool.exe"],
+        "spotify" => vec!["spotify:"],
+        "discord" => vec!["discord:"],
+        "steam" => vec!["steam://open/main"],
+        "whatsapp" | "whats app" => vec!["whatsapp:"],
+        "telegram" => vec!["tg:"],
+        "vscode" | "vs code" | "visual studio code" | "code" => vec!["code"],
+        "word" | "microsoft word" => vec!["winword"],
+        "excel" | "microsoft excel" => vec!["excel"],
+        "powerpoint" | "microsoft powerpoint" => vec!["powerpnt"],
+        "youtube" => vec!["https://www.youtube.com"],
+        "gmail" => vec!["https://mail.google.com"],
+        "github" => vec!["https://github.com"],
+        "notion" => vec!["https://www.notion.so"],
+        "figma" => vec!["https://www.figma.com"],
+        "chatgpt" => vec!["https://chatgpt.com"],
+        "claude" => vec!["https://claude.ai"],
+        "reddit" => vec!["https://www.reddit.com"],
+        "twitch" => vec!["https://www.twitch.tv"],
+        _ => Vec::new(),
+    };
+
+    for t in direct_targets {
+        // For Paint/Notepad/Calc/WT/PowerShell/CMD, try direct spawn or ShellExecuteW
+        if t.contains('\\') && !Path::new(t).exists() {
+            continue;
+        }
+        if open_url_or_path(t) {
+            return json!({ "success": true, "app": raw });
+        }
+    }
+
+    // 4. Search Start Menu & Desktop shortcuts (.lnk / .url) for installed apps & games
+    if let Some(lnk) = find_installed_shortcut(&clean) {
+        if open_url_or_path(&lnk.to_string_lossy()) {
+            return json!({ "success": true, "app": lnk.file_stem().and_then(|s| s.to_str()).unwrap_or(raw) });
+        }
+    }
+
+    // 5. Search Desktop, Documents, Downloads, Pictures for matching user file
+    if let Some(found) = find_user_file_by_name(raw) {
         let ok = open_url_or_path(&found.to_string_lossy());
         return json!({ "success": ok, "app": found.to_string_lossy() });
     }
 
-    // Fallback: let Windows shell launch Start Menu / PATH app
-    let ok = open_url_or_path(q);
-    json!({ "success": ok, "app": q })
+    // 6. Final native ShellExecuteW attempt (returns false honestly if Windows cannot find it)
+    let ok = open_url_or_path(raw);
+    if ok {
+        json!({ "success": true, "app": raw })
+    } else {
+        json!({ "success": false, "app": raw, "error": format!("Could not find an installed app or file named \"{}\".", raw) })
+    }
 }
 
 pub fn find_user_file_by_name(query: &str) -> Option<PathBuf> {

@@ -45,26 +45,30 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN,
-    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MENU, VK_RETURN, VK_RWIN,
-    VK_SHIFT,
+    KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState, ShellExecuteW, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SC_CLOSE,
-    SM_CXSCREEN, SM_CYSCREEN, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE,
-    SW_SHOWNOACTIVATE, WM_CLOSE, WM_SYSCOMMAND, WS_CAPTION, WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetCursorPos, SetForegroundWindow,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST,
+    HWND_TOPMOST, SC_CLOSE, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+    SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WM_CLOSE, WM_SYSCOMMAND, WS_CAPTION,
+    WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1261,10 +1265,39 @@ pub fn send_ctrl_v(press_enter: bool) {
     }
 }
 
-pub fn mouse_move(x: i32, y: i32) {
+/// Moves the pointer via real SendInput(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
+/// so WinUI 3 / DirectInk (Windows 11 Paint), Chromium, Electron, and canvases receive genuine pointer-move events.
+fn send_mouse_move_abs(x: i32, y: i32) {
     unsafe {
-        let _ = SetCursorPos(x, y);
+        let mut vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let mut vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let mut vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let mut vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw <= 1 || vh <= 1 {
+            vx = 0;
+            vy = 0;
+            vw = GetSystemMetrics(SM_CXSCREEN).max(2);
+            vh = GetSystemMetrics(SM_CYSCREEN).max(2);
+        }
+        let abs_x = (((x - vx) as f64) * 65535.0 / ((vw - 1).max(1) as f64)).round() as i32;
+        let abs_y = (((y - vy) as f64) * 65535.0 / ((vh - 1).max(1) as f64)).round() as i32;
+        let mv = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: abs_x,
+                    dy: abs_y,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    ..Default::default()
+                },
+            },
+        };
+        SendInput(&[mv], std::mem::size_of::<INPUT>() as i32);
     }
+}
+
+pub fn mouse_move(x: i32, y: i32) {
+    send_mouse_move_abs(x, y);
 }
 
 pub fn mouse_scroll(x: Option<i32>, y: Option<i32>, delta_clicks: i32) {
@@ -1594,6 +1627,70 @@ pub fn get_top_visible_app_hwnd() -> isize {
         .unwrap_or(0)
 }
 
+/// Launches an executable, shortcut (.lnk), URL, URI protocol, or document via native Win32 ShellExecuteW.
+/// Returns true ONLY when Windows actually accepts and launches the target (> 32).
+pub fn shell_open(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let verb = to_wide("open");
+    let file = to_wide(trimmed);
+    unsafe {
+        let hinst = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        (hinst.0 as isize) > 32
+    }
+}
+
+/// Reliably restores and raises a window above all others on Windows 11, bypassing background
+/// foreground-lock throttling via AttachThreadInput + BringWindowToTop + topmost Z-order bump.
+fn force_bring_window_to_front(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+
+        let cur_tid = GetCurrentThreadId();
+        let fg_hwnd = GetForegroundWindow();
+        let fg_tid = if !fg_hwnd.0.is_null() {
+            GetWindowThreadProcessId(fg_hwnd, None)
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+
+        let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_tgt =
+            target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+
+        // If Windows still held foreground lock, momentarily lift Z-order so the window pops visibly to front
+        if GetForegroundWindow() != hwnd {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+
+        if attached_tgt {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+}
+
 /// Brings a visible non-Kibo desktop window matching `query` (by app name or title) to the foreground.
 pub fn focus_window_by_name(query: &str) -> Result<String, String> {
     let tokens = normalize_app_aliases(query);
@@ -1613,13 +1710,8 @@ pub fn focus_window_by_name(query: &str) -> Result<String, String> {
         return Err(format!("No open window found matching \"{}\"", query));
     };
 
-    unsafe {
-        let hwnd = HWND(target.hwnd as *mut std::ffi::c_void);
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-        let _ = SetForegroundWindow(hwnd);
-    }
+    let hwnd = HWND(target.hwnd as *mut std::ffi::c_void);
+    force_bring_window_to_front(hwnd);
     Ok(target.title)
 }
 
@@ -1799,7 +1891,7 @@ where
     }
     unsafe {
         let (sx, sy) = points[0];
-        let _ = SetCursorPos(sx, sy);
+        send_mouse_move_abs(sx, sy);
         std::thread::sleep(Duration::from_millis(24));
 
         let down = INPUT {
@@ -1834,7 +1926,7 @@ where
                 let t = (s as f64) / (steps as f64);
                 let nx = (x0 as f64 + dx * t).round() as i32;
                 let ny = (y0 as f64 + dy * t).round() as i32;
-                let _ = SetCursorPos(nx, ny);
+                send_mouse_move_abs(nx, ny);
                 cur_x = nx;
                 cur_y = ny;
                 if step_delay_ms > 0 {
@@ -1858,14 +1950,14 @@ where
             },
         };
         SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
-        std::thread::sleep(Duration::from_millis(16));
+        std::thread::sleep(Duration::from_millis(18));
         !aborted
     }
 }
 
 pub fn mouse_click(x: i32, y: i32, double_click: bool, right_click: bool) {
     unsafe {
-        let _ = SetCursorPos(x, y);
+        send_mouse_move_abs(x, y);
         // Let Windows deliver WM_MOUSEMOVE so Chromium/Electron/UWP hover & hit-tests activate reliably
         std::thread::sleep(Duration::from_millis(22));
         let (down_flag, up_flag) = if right_click {

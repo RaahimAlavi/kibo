@@ -213,7 +213,8 @@ function buildLiveToolDeclarations() {
         },
         {
           name: 'open_app_or_url',
-          description: 'Open a Windows app (e.g. "chrome", "spotify", "discord", "paint", "task manager", "notepad", "vscode") or an https:// URL.',
+          description:
+            'Open OR bring to front ANY Windows app (e.g. "paint", "chrome", "spotify", "discord", "task manager", "notepad", "vscode", "steam", "epic games") or https:// URL. ALWAYS call this whenever the user asks to open or launch an app, even if you see its icon on the taskbar or think it might already be open - it restores minimized windows automatically or launches fresh.',
           parameters: {
             type: 'OBJECT',
             properties: { target: { type: 'STRING' } },
@@ -526,6 +527,7 @@ export class KiboLiveSession {
   private lastScreenSize = { w: 1920, h: 1080 };
   private lastCursorPos = { x: 960, y: 420 };
   private forceNextFrame = true;
+  private frameInFlight = false;
   private userJustSpokeAt = 0;
   private apiKey = '';
   private userName = '';
@@ -637,12 +639,18 @@ export class KiboLiveSession {
   }
 
   public abortControl(reason = 'manual_stop') {
+    if (reason === 'mouse_override') {
+      // Only stop the active stroke/drag on mouse movement - never permanently lock user out of Co-Pilot!
+      this.setActionToast('Stopped action (mouse moved)', 2400);
+      this.emit({
+        status: this.state.active ? 'listening' : 'idle',
+      });
+      return;
+    }
     this.controlAborted = true;
     const label =
       reason === 'double_esc'
         ? 'Paused via Double-Esc (Guide only)'
-        : reason === 'mouse_override'
-        ? 'Mouse takeover (Guide only)'
         : 'Control paused (Guide only)';
     this.emit({
       mode: 'guide',
@@ -751,9 +759,9 @@ export class KiboLiveSession {
       `2. NEVER call pin_screen_note for normal replies or action confirmations. ONLY call pin_screen_note if the user explicitly asks to point out a button or pin notes on screen.`,
       `3. If the user asks to customize Kibo or the Live box (e.g. "make the text box larger", "make the font bigger", "move it to the bottom / top right / follow cursor", "keep replies visible longer", "switch to floating notch", "switch to guide mode"), call customize_kibo immediately!`,
       `4. In Co-Pilot mode, execute PC actions right away:`,
-      `   - Close app/window -> close_app(appName) (NEVER Alt+F4). Pass "active" to close the front window, or the app name like "chrome", "notepad", "discord".`,
+      `   - Open app or URL -> ALWAYS call open_app_or_url(target) whenever the user says "open <app>" or "launch <app>" - NEVER just reply "it's already open" because of a taskbar icon or older screen frame! open_app_or_url automatically restores minimized windows or launches the app fresh.`,
+      `   - Close app/window -> close_app(appName) (NEVER Alt+F4). Pass "active" to close the front window, or the app name like "chrome", "notepad", "discord", "paint".`,
       `   - Switch open window -> switch_window(appName).`,
-      `   - Open app or URL -> open_app_or_url(target).`,
       `   - Click/type/scroll/drag/shortcut -> click_on_screen (ALWAYS pass visual xNorm & yNorm 0-1000!) / type_on_screen / scroll_screen / drag_mouse / press_shortcut.`,
       `   - Draw in Paint/Figma/whiteboard -> draw_strokes (use preset: "house"|"smiley"|"cat"|"car"|"tree"|"sun"|"flower"|"stickman"|"rocket"|"heart"|"star"|"crown"|"mountain"|"fish"|"robot" with cx/cy inside the white canvas, or pass explicit points/coordinates for custom sketches).`,
       `5. HONESTY RULE: If any tool returns ok: false or success: false, NEVER say you did it! Briefly tell the user it failed and why.`,
@@ -955,8 +963,10 @@ export class KiboLiveSession {
         const rms = Math.sqrt(sumSq / input.length);
         const now = performance.now();
         if (rms > 0.022) {
-          if (now - this.userJustSpokeAt > 2500) {
+          if (now - this.userJustSpokeAt > 1800) {
             this.forceNextFrame = true;
+            // Immediately capture a fresh screen frame when the user starts speaking so Gemini never acts on a stale frame
+            this.captureAndSendFrameNow();
           }
           this.userJustSpokeAt = now;
         }
@@ -1120,10 +1130,11 @@ export class KiboLiveSession {
   }
 
   private async captureAndSendFrameNow() {
-    if (!this.state.active || !this.state.screenEnabled) return;
+    if (this.frameInFlight || !this.state.active || !this.state.screenEnabled) return;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     const api = (window as any).kiboAPI;
     if (!api?.captureLiveFrame) return;
+    this.frameInFlight = true;
     try {
       const frame = await api.captureLiveFrame(this.lastScreenHash, true);
       if (frame?.ok) {
@@ -1142,7 +1153,10 @@ export class KiboLiveSession {
           this.emit({ framesSent: this.state.framesSent + 1 });
         }
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      this.frameInFlight = false;
+    }
   }
 
   private async resolveTargetBox(
@@ -1372,13 +1386,30 @@ export class KiboLiveSession {
     if (name === 'open_app_or_url') {
       const target = String(args.target || '').trim();
       if (!target) return { ok: false, error: 'Missing target' };
-      if (/^https?:\/\//i.test(target)) {
-        await api?.openUrl?.(target);
-      } else {
-        await api?.openApp?.(target);
+      // Clear any stale temporary "Click here" pins when launching/focusing an app
+      if (this.state.boxes.some((b) => b.kind === 'pin' && b.text === 'Click here')) {
+        this.emit({ boxes: this.state.boxes.filter((b) => !(b.kind === 'pin' && b.text === 'Click here')) });
       }
-      this.setActionToast(`Opened ${target}`, 2800);
-      return { ok: true, opened: target };
+      const res = /^https?:\/\//i.test(target)
+        ? await api?.openUrl?.(target)
+        : await api?.openApp?.(target);
+      if (res?.success) {
+        const label = res.app || target;
+        this.setActionToast(res.focused ? `Brought ${label} to front` : `Opened ${label}`, 2800);
+        // Send a second fresh screen snapshot ~1s later so Gemini sees newly launched apps finish rendering
+        setTimeout(() => {
+          this.captureAndSendFrameNow();
+        }, 1050);
+        return { ok: true, success: true, opened: label, focusedExisting: Boolean(res.focused) };
+      }
+      const errMsg = res?.error || `Could not open "${target}".`;
+      this.setActionToast(`Could not open ${target}`, 3000);
+      return {
+        ok: false,
+        success: false,
+        error: errMsg,
+        instruction: 'Do NOT claim it opened or is already open. Tell the user briefly why opening failed.',
+      };
     }
 
     if (name === 'switch_window') {
@@ -1447,7 +1478,8 @@ export class KiboLiveSession {
               kind: 'pin',
               hasRect: true,
             },
-            false
+            false,
+            5500
           );
         }
       }
