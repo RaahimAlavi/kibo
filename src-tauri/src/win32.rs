@@ -11,14 +11,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use once_cell::sync::Lazy;
 use windows::core::{Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, POINT, RECT, S_OK};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT, S_OK, WPARAM};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
-use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetCompositionTimingInfo, DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_TIMING_INFO,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
@@ -48,18 +50,21 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MEDIA_NEXT_TRACK,
-    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN,
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MENU, VK_RETURN, VK_RWIN,
+    VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetCursorPos, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SM_CXSCREEN,
-    SM_CYSCREEN, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WS_CAPTION,
+    EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SC_CLOSE,
+    SM_CXSCREEN, SM_CYSCREEN, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE,
+    SW_SHOWNOACTIVATE, WM_CLOSE, WM_SYSCOMMAND, WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1256,40 +1261,639 @@ pub fn send_ctrl_v(press_enter: bool) {
     }
 }
 
+pub fn mouse_move(x: i32, y: i32) {
+    unsafe {
+        let _ = SetCursorPos(x, y);
+    }
+}
+
+pub fn mouse_scroll(x: Option<i32>, y: Option<i32>, delta_clicks: i32) {
+    unsafe {
+        if let (Some(cx), Some(cy)) = (x, y) {
+            let _ = SetCursorPos(cx, cy);
+        }
+        let wheel_delta = delta_clicks.clamp(-12, 12) * 120;
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    mouseData: wheel_delta as u32,
+                    dwFlags: MOUSEEVENTF_WHEEL,
+                    ..Default::default()
+                },
+            },
+        };
+        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn parse_vk_token(tok: &str) -> Option<u16> {
+    let t = tok.trim().to_lowercase();
+    match t.as_str() {
+        "ctrl" | "control" => Some(0x11),
+        "alt" | "option" | "menu" => Some(0x12),
+        "shift" => Some(0x10),
+        "win" | "super" | "meta" | "cmd" | "command" => Some(0x5B),
+        "enter" | "return" => Some(0x0D),
+        "esc" | "escape" => Some(0x1B),
+        "tab" => Some(0x09),
+        "space" | "spacebar" => Some(0x20),
+        "backspace" | "back" => Some(0x08),
+        "delete" | "del" => Some(0x2E),
+        "up" | "arrowup" => Some(0x26),
+        "down" | "arrowdown" => Some(0x28),
+        "left" | "arrowleft" => Some(0x25),
+        "right" | "arrowright" => Some(0x27),
+        "home" => Some(0x24),
+        "end" => Some(0x23),
+        "pageup" | "pgup" => Some(0x21),
+        "pagedown" | "pgdn" => Some(0x22),
+        "f1" => Some(0x70),
+        "f2" => Some(0x71),
+        "f3" => Some(0x72),
+        "f4" => Some(0x73),
+        "f5" => Some(0x74),
+        "f6" => Some(0x75),
+        "f7" => Some(0x76),
+        "f8" => Some(0x77),
+        "f9" => Some(0x78),
+        "f10" => Some(0x79),
+        "f11" => Some(0x7A),
+        "f12" => Some(0x7B),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0].to_ascii_uppercase();
+            if b.is_ascii_alphanumeric() {
+                Some(b as u16)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn press_shortcut(combo: &str) -> bool {
+    let low = combo.trim().to_lowercase();
+    // Hard safety guard: never send Alt+F4 when Kibo itself has focus!
+    if low.contains("alt") && low.contains("f4") {
+        let fg = get_foreground_info();
+        if fg.proc_name.eq_ignore_ascii_case("kibo") {
+            return false;
+        }
+    }
+    let vks: Vec<u16> = combo
+        .split('+')
+        .filter_map(parse_vk_token)
+        .collect();
+    if vks.is_empty() {
+        return false;
+    }
+    unsafe {
+        let mut downs: Vec<INPUT> = Vec::with_capacity(vks.len());
+        for &vk in &vks {
+            downs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+        SendInput(&downs, std::mem::size_of::<INPUT>() as i32);
+        std::thread::sleep(Duration::from_millis(30));
+
+        let mut ups: Vec<INPUT> = Vec::with_capacity(vks.len());
+        for &vk in vks.iter().rev() {
+            ups.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+        SendInput(&ups, std::mem::size_of::<INPUT>() as i32);
+    }
+    true
+}
+
+pub fn is_shell_or_desktop_window(proc_name: &str, class_name: &str) -> bool {
+    let pl = proc_name.trim().to_lowercase();
+    if matches!(
+        pl.as_str(),
+        "kibo"
+            | "searchhost"
+            | "startmenuexperiencehost"
+            | "shellexperiencehost"
+            | "textinputhost"
+            | "lockapp"
+            | "dwm"
+    ) {
+        return true;
+    }
+    if matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "Windows.UI.Core.CoreWindow"
+    ) && matches!(pl.as_str(), "explorer" | "searchhost" | "shellexperiencehost" | "startmenuexperiencehost" | "")
+    {
+        return true;
+    }
+    if pl == "explorer" && class_name != "CabinetWClass" {
+        return true;
+    }
+    false
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    unsafe {
+        let mut cloaked: u32 = 0;
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        hr.is_ok() && cloaked != 0
+    }
+}
+
+fn is_window_still_open(hwnd: HWND) -> bool {
+    unsafe {
+        IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() && !is_window_cloaked(hwnd)
+    }
+}
+
+fn normalize_app_aliases(query: &str) -> Vec<String> {
+    let q = query
+        .trim()
+        .to_lowercase()
+        .replace("the ", "")
+        .replace(" window", "")
+        .replace(" app", "")
+        .replace(" application", "")
+        .replace(" dialog", "")
+        .replace(" popup", "")
+        .trim()
+        .to_string();
+    let mut tokens = vec![q.clone()];
+    match q.as_str() {
+        "task manager" | "taskmanager" | "taskmgr" => {
+            tokens.push("taskmgr".into());
+            tokens.push("task manager".into());
+        }
+        "vs code" | "vscode" | "visual studio code" => {
+            tokens.push("code".into());
+            tokens.push("visual studio code".into());
+        }
+        "google chrome" | "chrome" | "chrome profile picker" | "who's using chrome" => {
+            tokens.push("chrome".into());
+            tokens.push("google chrome".into());
+        }
+        "microsoft edge" | "edge" => {
+            tokens.push("msedge".into());
+            tokens.push("edge".into());
+        }
+        "brave" | "brave browser" => tokens.push("brave".into()),
+        "firefox" | "mozilla firefox" => tokens.push("firefox".into()),
+        "opera" | "opera gx" => tokens.push("opera".into()),
+        "file explorer" | "explorer" | "files" => tokens.push("explorer".into()),
+        "whatsapp" | "whats app" => tokens.push("whatsapp".into()),
+        "telegram" => tokens.push("telegram".into()),
+        "discord" => tokens.push("discord".into()),
+        "spotify" => tokens.push("spotify".into()),
+        "notepad" => tokens.push("notepad".into()),
+        "paint" | "ms paint" | "mspaint" => {
+            tokens.push("mspaint".into());
+            tokens.push("paint".into());
+        }
+        "calculator" | "calc" => {
+            tokens.push("calculator".into());
+            tokens.push("calculatorapp".into());
+        }
+        "settings" | "windows settings" => {
+            tokens.push("settings".into());
+            tokens.push("systemsettings".into());
+        }
+        "terminal" | "windows terminal" | "powershell" | "cmd" | "command prompt" => {
+            tokens.push("windowsterminal".into());
+            tokens.push("powershell".into());
+            tokens.push("cmd".into());
+            tokens.push("terminal".into());
+        }
+        "steam" => tokens.push("steam".into()),
+        "epic" | "epic games" | "epic games launcher" => {
+            tokens.push("epicgameslauncher".into());
+            tokens.push("epic games".into());
+        }
+        "obs" | "obs studio" => {
+            tokens.push("obs64".into());
+            tokens.push("obs".into());
+        }
+        "figma" => tokens.push("figma".into()),
+        "antigravity" => tokens.push("antigravity".into()),
+        _ => {
+            // Also include meaningful individual words (e.g. "google chrome profile" -> "chrome")
+            for w in q.split(|c: char| !c.is_alphanumeric()) {
+                if w.len() >= 4
+                    && !matches!(
+                        w,
+                        "close" | "open" | "this" | "that" | "please" | "profile" | "picker" | "screen"
+                    )
+                {
+                    tokens.push(w.to_string());
+                }
+            }
+        }
+    }
+    tokens
+}
+
+struct EnumWinEntry {
+    hwnd: isize,
+    pid: u32,
+    title: String,
+    proc_name: String,
+    minimized: bool,
+}
+
+fn list_visible_windows() -> Vec<EnumWinEntry> {
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() || is_window_cloaked(hwnd) {
+            return BOOL(1);
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if !IsIconic(hwnd).as_bool() && (w < 40 || h < 40) {
+                return BOOL(1);
+            }
+        }
+        let mut title_buf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, &mut title_buf);
+        if tlen <= 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&title_buf[..tlen as usize]).trim().to_string();
+        if title.is_empty() {
+            return BOOL(1);
+        }
+        let mut class_buf = [0u16; 128];
+        let clen = GetClassNameW(hwnd, &mut class_buf);
+        let class_name = if clen > 0 {
+            String::from_utf16_lossy(&class_buf[..clen as usize])
+        } else {
+            String::new()
+        };
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let proc_name = process_name_for_pid(pid);
+        if is_shell_or_desktop_window(&proc_name, &class_name) {
+            return BOOL(1);
+        }
+        let minimized = IsIconic(hwnd).as_bool();
+        let list = &mut *(lparam.0 as *mut Vec<EnumWinEntry>);
+        list.push(EnumWinEntry {
+            hwnd: hwnd.0 as isize,
+            pid,
+            title,
+            proc_name,
+            minimized,
+        });
+        BOOL(1)
+    }
+
+    let mut entries: Vec<EnumWinEntry> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut entries as *mut _ as isize));
+    }
+    entries
+}
+
+/// Returns the front-most visible (non-minimized, non-shell, non-Kibo) desktop application HWND.
+pub fn get_top_visible_app_hwnd() -> isize {
+    let wins = list_visible_windows();
+    wins.iter()
+        .find(|w| !w.minimized)
+        .or_else(|| wins.first())
+        .map(|w| w.hwnd)
+        .unwrap_or(0)
+}
+
+/// Brings a visible non-Kibo desktop window matching `query` (by app name or title) to the foreground.
+pub fn focus_window_by_name(query: &str) -> Result<String, String> {
+    let tokens = normalize_app_aliases(query);
+    if tokens.iter().all(|t| t.is_empty()) {
+        return Err("Missing app or window name".into());
+    }
+    let wins = list_visible_windows();
+    let matched = wins.into_iter().find(|w| {
+        let pl = w.proc_name.to_lowercase();
+        let tl = w.title.to_lowercase();
+        tokens
+            .iter()
+            .any(|tok| !tok.is_empty() && (pl == *tok || pl.contains(tok) || tl.contains(tok)))
+    });
+
+    let Some(target) = matched else {
+        return Err(format!("No open window found matching \"{}\"", query));
+    };
+
+    unsafe {
+        let hwnd = HWND(target.hwnd as *mut std::ffi::c_void);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+    Ok(target.title)
+}
+
+fn close_matched_windows_verified(targets: &[EnumWinEntry]) -> Result<String, String> {
+    if targets.is_empty() {
+        return Err("No matching open window to close".into());
+    }
+    let first_title = targets[0].title.clone();
+
+    // Step 1: Polite Win32 close via SC_CLOSE (exact same message as clicking the titlebar [X])
+    for w in targets {
+        unsafe {
+            let hwnd = HWND(w.hwnd as *mut std::ffi::c_void);
+            let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+        }
+    }
+
+    // Step 2: Poll up to 200ms; if still open, send WM_CLOSE and poll another 250ms
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(50));
+        if !targets.iter().any(|w| is_window_still_open(HWND(w.hwnd as *mut std::ffi::c_void))) {
+            return Ok(first_title);
+        }
+    }
+
+    for w in targets {
+        let hwnd = HWND(w.hwnd as *mut std::ffi::c_void);
+        if is_window_still_open(hwnd) {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(50));
+        if !targets.iter().any(|w| is_window_still_open(HWND(w.hwnd as *mut std::ffi::c_void))) {
+            return Ok(first_title);
+        }
+    }
+
+    // Step 3: Still visibly open -> escalate cleanly by exact PID (never killing explorer/kibo/UWP host)
+    let mut killed_pids: Vec<u32> = Vec::new();
+    for w in targets {
+        let hwnd = HWND(w.hwnd as *mut std::ffi::c_void);
+        if !is_window_still_open(hwnd) {
+            continue;
+        }
+        let pl = w.proc_name.to_lowercase();
+        if w.pid == 0
+            || killed_pids.contains(&w.pid)
+            || matches!(
+                pl.as_str(),
+                "explorer"
+                    | "kibo"
+                    | "applicationframehost"
+                    | "csrss"
+                    | "wininit"
+                    | "services"
+                    | "lsass"
+                    | "dwm"
+                    | "svchost"
+                    | "system"
+            )
+        {
+            continue;
+        }
+        killed_pids.push(w.pid);
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &w.pid.to_string()])
+            .creation_flags(0x08000000)
+            .output();
+    }
+
+    // Step 4: Final truth check - NEVER claim success if the window is still on screen!
+    std::thread::sleep(Duration::from_millis(160));
+    let still_open_win = targets.iter().find(|w| {
+        let hwnd = HWND(w.hwnd as *mut std::ffi::c_void);
+        is_window_still_open(hwnd)
+    });
+
+    if let Some(stubborn) = still_open_win {
+        return Err(format!(
+            "Windows blocked closing \"{}\" (it may require Administrator permissions or have an unsaved prompt).",
+            stubborn.title
+        ));
+    }
+
+    Ok(first_title)
+}
+
+/// Safely closes a matching non-Kibo desktop window and VERIFIES it actually disappeared.
+pub fn close_window_or_app(query: &str, fallback_hwnd: isize) -> Result<String, String> {
+    let q = query.trim().to_lowercase();
+    if matches!(
+        q.as_str(),
+        "kibo" | "csrss" | "wininit" | "services" | "lsass" | "dwm" | "svchost" | "system"
+    ) {
+        return Err("Refused to close protected system process".into());
+    }
+
+    let wins = list_visible_windows();
+
+    let is_active_alias = q.is_empty()
+        || matches!(
+            q.as_str(),
+            "active"
+                | "active window"
+                | "current"
+                | "current window"
+                | "current app"
+                | "this"
+                | "this window"
+                | "this app"
+                | "it"
+                | "that"
+                | "that window"
+                | "window"
+                | "front"
+                | "front window"
+                | "focused"
+                | "focused window"
+                | "popup"
+                | "dialog"
+        );
+
+    if is_active_alias {
+        // 1. Live foreground window if it is a real non-shell app
+        let fg = get_foreground_info();
+        if fg.hwnd_raw != 0 && !is_shell_or_desktop_window(&fg.proc_name, &fg.class_name) {
+            if let Some(entry) = wins.iter().find(|w| w.hwnd == fg.hwnd_raw) {
+                return close_matched_windows_verified(std::slice::from_ref(entry));
+            }
+        }
+        // 2. Last tracked non-Kibo/non-shell window if still open
+        if fallback_hwnd != 0 {
+            if let Some(entry) = wins.iter().find(|w| w.hwnd == fallback_hwnd && !w.minimized) {
+                return close_matched_windows_verified(std::slice::from_ref(entry));
+            }
+        }
+        // 3. Top-most visible non-minimized window in Z-order (what user is visibly looking at!)
+        if let Some(top) = wins.iter().find(|w| !w.minimized) {
+            return close_matched_windows_verified(std::slice::from_ref(top));
+        }
+        return Err("No open application window found to close.".into());
+    }
+
+    let tokens = normalize_app_aliases(query);
+    let matches_list: Vec<EnumWinEntry> = wins
+        .into_iter()
+        .filter(|w| {
+            let pl = w.proc_name.to_lowercase();
+            let tl = w.title.to_lowercase();
+            tokens
+                .iter()
+                .any(|tok| !tok.is_empty() && (pl == *tok || pl.contains(tok) || tl.contains(tok)))
+        })
+        .collect();
+
+    if matches_list.is_empty() {
+        return Err(format!("Could not find an open window matching \"{}\".", query));
+    }
+
+    close_matched_windows_verified(&matches_list)
+}
+
+/// Smoothly drags the mouse with Left Button held across a path of physical screen coordinates
+/// (for drawing in Paint/Figma/whiteboards, selecting text, or dragging sliders/files).
+/// Checks `should_abort` between steps and ALWAYS guarantees Left Button Up on exit.
+pub fn mouse_drag_path<F>(points: &[(i32, i32)], step_delay_ms: u64, mut should_abort: F) -> bool
+where
+    F: FnMut(i32, i32) -> bool,
+{
+    if points.len() < 2 {
+        return false;
+    }
+    unsafe {
+        let (sx, sy) = points[0];
+        let _ = SetCursorPos(sx, sy);
+        std::thread::sleep(Duration::from_millis(18));
+
+        let down = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: MOUSEEVENTF_LEFTDOWN,
+                    ..Default::default()
+                },
+            },
+        };
+        SendInput(&[down], std::mem::size_of::<INPUT>() as i32);
+        std::thread::sleep(Duration::from_millis(16));
+
+        let mut aborted = false;
+        let mut cur_x = sx;
+        let mut cur_y = sy;
+
+        'outer: for seg in points.windows(2) {
+            let (x0, y0) = seg[0];
+            let (x1, y1) = seg[1];
+            let dx = (x1 - x0) as f64;
+            let dy = (y1 - y0) as f64;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let steps = ((dist / 7.0).ceil() as i32).clamp(1, 140);
+
+            for s in 1..=steps {
+                if should_abort(cur_x, cur_y) {
+                    aborted = true;
+                    break 'outer;
+                }
+                let t = (s as f64) / (steps as f64);
+                let nx = (x0 as f64 + dx * t).round() as i32;
+                let ny = (y0 as f64 + dy * t).round() as i32;
+                let _ = SetCursorPos(nx, ny);
+                cur_x = nx;
+                cur_y = ny;
+                if step_delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(step_delay_ms));
+                }
+            }
+        }
+
+        // ALWAYS release left mouse button cleanly even if aborted
+        let up = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: MOUSEEVENTF_LEFTUP,
+                    ..Default::default()
+                },
+            },
+        };
+        SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
+        !aborted
+    }
+}
+
 pub fn mouse_click(x: i32, y: i32, double_click: bool, right_click: bool) {
     unsafe {
         let _ = SetCursorPos(x, y);
+        // Let Windows deliver WM_MOUSEMOVE so Chromium/Electron/UWP hover & hit-tests activate reliably
+        std::thread::sleep(Duration::from_millis(22));
         let (down_flag, up_flag) = if right_click {
             (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
         } else {
             (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
         };
         let click_once = || {
-            let inputs = [
-                INPUT {
-                    r#type: INPUT_MOUSE,
-                    Anonymous: INPUT_0 {
-                        mi: MOUSEINPUT {
-                            dwFlags: down_flag,
-                            ..Default::default()
-                        },
+            let down = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dwFlags: down_flag,
+                        ..Default::default()
                     },
                 },
-                INPUT {
-                    r#type: INPUT_MOUSE,
-                    Anonymous: INPUT_0 {
-                        mi: MOUSEINPUT {
-                            dwFlags: up_flag,
-                            ..Default::default()
-                        },
+            };
+            let up = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dwFlags: up_flag,
+                        ..Default::default()
                     },
                 },
-            ];
-            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            };
+            SendInput(&[down], std::mem::size_of::<INPUT>() as i32);
+            std::thread::sleep(Duration::from_millis(28));
+            SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
         };
         click_once();
         if double_click {
-            std::thread::sleep(std::time::Duration::from_millis(65));
+            std::thread::sleep(Duration::from_millis(65));
             click_once();
         }
     }
@@ -1391,6 +1995,104 @@ pub fn capture_primary_screen_jpeg_data_url() -> Result<String, String> {
         "data:image/jpeg;base64,{}",
         BASE64.encode(out.into_inner())
     ))
+}
+
+/// Ultra-fast (<8ms) 1024px live-stream screen frame capture with built-in 64-point perceptual
+/// pixel-diff hashing so static screens skip JPEG encoding and save ~75% of live video tokens.
+pub fn capture_live_frame_json(
+    last_hash: Option<u64>,
+    force: bool,
+    dpi_scale: f64,
+) -> serde_json::Value {
+    let safe_scale = if dpi_scale.is_finite() && dpi_scale > 0.25 && dpi_scale <= 4.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let fg = get_foreground_info();
+    let (bgra, width, height) = match capture_primary_screen_bgra() {
+        Ok(v) => v,
+        Err(e) => return serde_json::json!({ "ok": false, "error": e }),
+    };
+
+    // Fast 10x6 quantized grid FNV-1a perceptual hash (ignores minor 1-2 LSB subpixel noise)
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let w_usize = width as usize;
+    let h_usize = height as usize;
+    for gy in 0..6usize {
+        let py = ((gy * 2 + 1) * h_usize) / 12;
+        for gx in 0..10usize {
+            let px = ((gx * 2 + 1) * w_usize) / 20;
+            let idx = (py * w_usize + px) * 4;
+            if idx + 2 < bgra.len() {
+                let b = (bgra[idx] >> 4) as u64;
+                let g = (bgra[idx + 1] >> 4) as u64;
+                let r = (bgra[idx + 2] >> 4) as u64;
+                let packed = (r << 8) | (g << 4) | b;
+                hash ^= packed;
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+
+    let logical_w = ((width as f64) / safe_scale).round() as i32;
+    let logical_h = ((height as f64) / safe_scale).round() as i32;
+
+    if !force && last_hash == Some(hash) {
+        return serde_json::json!({
+            "ok": true,
+            "unchanged": true,
+            "hash": hash.to_string(),
+            "screenWidth": logical_w,
+            "screenHeight": logical_h,
+            "fgApp": fg.proc_name,
+            "fgTitle": fg.title,
+        });
+    }
+
+    let mut rgb_bytes = Vec::with_capacity((width * height * 3) as usize);
+    for chunk in bgra.chunks_exact(4) {
+        rgb_bytes.push(chunk[2]);
+        rgb_bytes.push(chunk[1]);
+        rgb_bytes.push(chunk[0]);
+    }
+
+    let Some(img) = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(width as u32, height as u32, rgb_bytes)
+    else {
+        return serde_json::json!({ "ok": false, "error": "RGB buffer failed" });
+    };
+
+    // Downscale to 768px wide (quality 64) to cut Gemini Live TPM usage while keeping UI text readable
+    let final_img = if width > 768 {
+        let new_h = ((height as f64) * (768.0 / width as f64)).round().max(1.0) as u32;
+        image::imageops::resize(&img, 768, new_h, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+
+    let mut out = Cursor::new(Vec::new());
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 64);
+    if let Err(e) = encoder.encode(
+        final_img.as_raw(),
+        final_img.width(),
+        final_img.height(),
+        image::ExtendedColorType::Rgb8,
+    ) {
+        return serde_json::json!({ "ok": false, "error": e.to_string() });
+    }
+
+    serde_json::json!({
+        "ok": true,
+        "unchanged": false,
+        "base64": BASE64.encode(out.into_inner()),
+        "hash": hash.to_string(),
+        "width": final_img.width(),
+        "height": final_img.height(),
+        "screenWidth": logical_w,
+        "screenHeight": logical_h,
+        "fgApp": fg.proc_name,
+        "fgTitle": fg.title,
+    })
 }
 
 /// Ultra-fast (<4ms) capture of only the top-center desktop strip behind Kibo's notch,

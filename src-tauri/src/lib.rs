@@ -112,6 +112,12 @@ static OVERLAY_SURFACE: Lazy<Mutex<(Option<String>, Option<bool>)>> =
     Lazy::new(|| Mutex::new((None, None)));
 
 static GAME_STEALTH_HIDDEN: AtomicBool = AtomicBool::new(false);
+static LIVE_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LIVE_CURSOR_TRACKING: AtomicBool = AtomicBool::new(false);
+static LIVE_ABORT_FLAG: AtomicBool = AtomicBool::new(false);
+static APP_QUITTING: AtomicBool = AtomicBool::new(false);
+static LAST_SCRIPTED_CURSOR: Lazy<Mutex<Option<(i32, i32, std::time::Instant)>>> =
+    Lazy::new(|| Mutex::new(None));
 
 fn apply_game_stealth_hidden(app: &AppHandle, hidden: bool) {
     let prev = GAME_STEALTH_HIDDEN.swap(hidden, Ordering::SeqCst);
@@ -761,12 +767,18 @@ async fn scan_ui_elements(app: AppHandle) -> Value {
         .and_then(|w| w.scale_factor().ok())
         .unwrap_or(1.0);
     let fg = win32::get_foreground_info();
-    let fg_low = fg.proc_name.to_lowercase();
-    let target_hwnd = if fg_low == "kibo" || fg_low.is_empty() || fg.hwnd_raw == 0 {
-        LAST_NON_KIBO_WINDOW
-            .lock()
-            .map(|g| g.2)
-            .unwrap_or(0)
+    let fg_is_shell_or_kibo =
+        fg.hwnd_raw == 0 || win32::is_shell_or_desktop_window(&fg.proc_name, &fg.class_name);
+    let target_hwnd = if fg_is_shell_or_kibo {
+        let top_app = win32::get_top_visible_app_hwnd();
+        if top_app != 0 {
+            top_app
+        } else {
+            LAST_NON_KIBO_WINDOW
+                .lock()
+                .map(|g| g.2)
+                .unwrap_or(0)
+        }
     } else {
         fg.hwnd_raw
     };
@@ -779,6 +791,51 @@ async fn scan_ui_elements(app: AppHandle) -> Value {
 }
 
 #[tauri::command]
+fn set_live_mode_active(app: AppHandle, active: bool, track_cursor: Option<bool>) -> bool {
+    LIVE_MODE_ACTIVE.store(active, Ordering::SeqCst);
+    let track = active && track_cursor.unwrap_or(false);
+    LIVE_CURSOR_TRACKING.store(track, Ordering::SeqCst);
+    LIVE_ABORT_FLAG.store(false, Ordering::SeqCst);
+    if track {
+        let (cx, cy) = win32::get_cursor_pos();
+        let scale = app
+            .get_webview_window("main")
+            .and_then(|w| w.scale_factor().ok())
+            .unwrap_or(1.0)
+            .clamp(0.5, 4.0);
+        let _ = app.emit(
+            "kibo-live-cursor",
+            json!({
+                "x": ((cx as f64) / scale).round() as i32,
+                "y": ((cy as f64) / scale).round() as i32,
+            }),
+        );
+    } else if !active {
+        if let Ok(mut slot) = LAST_SCRIPTED_CURSOR.lock() {
+            *slot = None;
+        }
+    }
+    active
+}
+
+#[tauri::command]
+async fn capture_live_frame(
+    app: AppHandle,
+    last_hash: Option<String>,
+    force: Option<bool>,
+) -> Value {
+    let scale = app
+        .get_webview_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0);
+    let parsed_hash = last_hash.and_then(|s| s.parse::<u64>().ok());
+    let force_send = force.unwrap_or(false);
+    tokio::task::spawn_blocking(move || win32::capture_live_frame_json(parsed_hash, force_send, scale))
+        .await
+        .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
+}
+
+#[tauri::command]
 fn execute_ui_action(
     app: AppHandle,
     action: String,
@@ -786,7 +843,35 @@ fn execute_ui_action(
     y: Option<i32>,
     text: Option<String>,
     press_enter: Option<bool>,
+    delta: Option<i32>,
+    keys: Option<String>,
+    respect_mouse_override: Option<bool>,
 ) -> Value {
+    // Safety override for rapid chained Live Co-Pilot bursts: only abort if the user actively
+    // yanks the mouse >140px away within 350ms of Kibo's last automated step (never blocking normal clicks).
+    if respect_mouse_override.unwrap_or(false) {
+        if let Ok(guard) = LAST_SCRIPTED_CURSOR.lock() {
+            if let Some((lx, ly, ts)) = *guard {
+                if ts.elapsed() < Duration::from_millis(350) {
+                    let (cx, cy) = win32::get_cursor_pos();
+                    let dist = (((cx - lx).pow(2) + (cy - ly).pow(2)) as f64).sqrt();
+                    if dist > 140.0 {
+                        drop(guard);
+                        if let Ok(mut slot) = LAST_SCRIPTED_CURSOR.lock() {
+                            *slot = None;
+                        }
+                        let _ = app.emit("kibo-live-kill", "mouse_override");
+                        return json!({
+                            "ok": false,
+                            "aborted": true,
+                            "reason": "user_mouse_override"
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     let scale = app
         .get_webview_window("main")
         .and_then(|w| w.scale_factor().ok())
@@ -798,11 +883,26 @@ fn execute_ui_action(
             ((cy as f64) * scale).round() as i32,
         )
     };
+    let record_cursor = |px: i32, py: i32| {
+        if let Ok(mut slot) = LAST_SCRIPTED_CURSOR.lock() {
+            *slot = Some((px, py, std::time::Instant::now()));
+        }
+    };
+
     match action.as_str() {
+        "move" => {
+            if let (Some(cx), Some(cy)) = (x, y) {
+                let (px, py) = to_phys(cx, cy);
+                win32::mouse_move(px, py);
+                record_cursor(px, py);
+            }
+            json!({ "ok": true })
+        }
         "click" => {
             if let (Some(cx), Some(cy)) = (x, y) {
                 let (px, py) = to_phys(cx, cy);
                 win32::mouse_click(px, py, false, false);
+                record_cursor(px, py);
             }
             json!({ "ok": true })
         }
@@ -810,6 +910,7 @@ fn execute_ui_action(
             if let (Some(cx), Some(cy)) = (x, y) {
                 let (px, py) = to_phys(cx, cy);
                 win32::mouse_click(px, py, true, false);
+                record_cursor(px, py);
             }
             json!({ "ok": true })
         }
@@ -817,13 +918,34 @@ fn execute_ui_action(
             if let (Some(cx), Some(cy)) = (x, y) {
                 let (px, py) = to_phys(cx, cy);
                 win32::mouse_click(px, py, false, true);
+                record_cursor(px, py);
             }
             json!({ "ok": true })
+        }
+        "scroll" => {
+            let pos = match (x, y) {
+                (Some(cx), Some(cy)) => {
+                    let (px, py) = to_phys(cx, cy);
+                    record_cursor(px, py);
+                    (Some(px), Some(py))
+                }
+                _ => (None, None),
+            };
+            win32::mouse_scroll(pos.0, pos.1, delta.unwrap_or(-3));
+            json!({ "ok": true })
+        }
+        "shortcut" => {
+            let ok = keys
+                .as_deref()
+                .map(win32::press_shortcut)
+                .unwrap_or(false);
+            json!({ "ok": ok })
         }
         "type" | "type_direct" => {
             if let (Some(cx), Some(cy)) = (x, y) {
                 let (px, py) = to_phys(cx, cy);
                 win32::mouse_click(px, py, false, false);
+                record_cursor(px, py);
                 telemetry::sleep_ms(90);
             }
             if let Some(t) = text {
@@ -839,8 +961,94 @@ fn execute_ui_action(
 }
 
 #[tauri::command]
+async fn draw_screen_strokes(app: AppHandle, strokes: Vec<Vec<(i32, i32)>>) -> Value {
+    if strokes.is_empty() {
+        return json!({ "ok": false, "error": "No strokes provided" });
+    }
+    LIVE_ABORT_FLAG.store(false, Ordering::SeqCst);
+    let scale = app
+        .get_webview_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0)
+        .clamp(0.5, 4.0);
+    let app_clone = app.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let mut drawn = 0usize;
+        for stroke in strokes {
+            if stroke.len() < 2 {
+                continue;
+            }
+            let phys_pts: Vec<(i32, i32)> = stroke
+                .into_iter()
+                .map(|(x, y)| {
+                    (
+                        ((x as f64) * scale).round() as i32,
+                        ((y as f64) * scale).round() as i32,
+                    )
+                })
+                .collect();
+
+            let completed = win32::mouse_drag_path(&phys_pts, 4, |expected_x, expected_y| {
+                if LIVE_ABORT_FLAG.load(Ordering::Relaxed) {
+                    return true;
+                }
+                let (cx, cy) = win32::get_cursor_pos();
+                let dist = (((cx - expected_x).pow(2) + (cy - expected_y).pow(2)) as f64).sqrt();
+                if dist > 65.0 {
+                    LIVE_ABORT_FLAG.store(true, Ordering::SeqCst);
+                    let _ = app_clone.emit("kibo-live-kill", "mouse_override");
+                    return true;
+                }
+                false
+            });
+
+            if let Some(&(lx, ly)) = phys_pts.last() {
+                if let Ok(mut slot) = LAST_SCRIPTED_CURSOR.lock() {
+                    *slot = Some((lx, ly, std::time::Instant::now()));
+                }
+            }
+
+            if !completed {
+                return json!({
+                    "ok": false,
+                    "aborted": true,
+                    "drawnStrokes": drawn,
+                    "reason": "user_override"
+                });
+            }
+            drawn += 1;
+            std::thread::sleep(Duration::from_millis(45));
+        }
+        json!({ "ok": true, "drawnStrokes": drawn })
+    })
+    .await
+    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
+}
+
+#[tauri::command]
 fn open_app(app_name: String) -> Value {
     services::open_application(&app_name)
+}
+
+#[tauri::command]
+fn close_app(app_name: String) -> Value {
+    let fallback_hwnd = LAST_NON_KIBO_WINDOW
+        .lock()
+        .map(|g| g.2)
+        .unwrap_or(0);
+    match win32::close_window_or_app(&app_name, fallback_hwnd) {
+        Ok(closed) => json!({ "success": true, "closed": closed }),
+        Err(e) => json!({ "success": false, "error": e }),
+    }
+}
+
+#[tauri::command]
+fn switch_window(app_name: String) -> Value {
+    match win32::focus_window_by_name(&app_name) {
+        Ok(title) => json!({ "success": true, "focused": title }),
+        Err(e) => json!({ "success": false, "error": e }),
+    }
 }
 
 #[tauri::command]
@@ -1277,6 +1485,7 @@ async fn composio_create_calendar_event(
 
 #[tauri::command]
 fn quit_app(app: AppHandle) {
+    APP_QUITTING.store(true, Ordering::SeqCst);
     app.exit(0);
 }
 
@@ -1291,6 +1500,9 @@ fn start_background_watchers(app: AppHandle) {
         std::thread::spawn(move || {
             let mut last_x = -99999;
             let mut last_y = -99999;
+            let mut last_live_x = -99999;
+            let mut last_live_y = -99999;
+            let mut last_live_emit = std::time::Instant::now() - Duration::from_secs(1);
             let mut last_ignoring: Option<bool> = None;
             let mut last_peeking = false;
             let mut last_sig = String::new();
@@ -1318,6 +1530,24 @@ fn start_background_watchers(app: AppHandle) {
                 }
 
                 let (cx, cy) = win32::get_cursor_pos();
+
+                // Lightweight cursor broadcast ONLY when user explicitly chooses cursor-follow position
+                if LIVE_CURSOR_TRACKING.load(Ordering::Relaxed)
+                    && ((cx - last_live_x).abs() >= 6 || (cy - last_live_y).abs() >= 6)
+                    && last_live_emit.elapsed() >= Duration::from_millis(45)
+                {
+                    let scale = win.scale_factor().unwrap_or(1.0).clamp(0.5, 4.0);
+                    last_live_x = cx;
+                    last_live_y = cy;
+                    last_live_emit = std::time::Instant::now();
+                    let _ = win.emit(
+                        "kibo-live-cursor",
+                        json!({
+                            "x": ((cx as f64) / scale).round() as i32,
+                            "y": ((cy as f64) / scale).round() as i32,
+                        }),
+                    );
+                }
                 let hb = match HITBOX.lock() {
                     Ok(g) => g.clone(),
                     Err(_) => continue,
@@ -1456,8 +1686,36 @@ fn start_background_watchers(app: AppHandle) {
             let mut lasso_press_start: Option<Instant> = None;
             let mut lasso_poisoned = false;
 
+            // Global Double-Esc kill-switch for Kibo Live (Skydive Mode)
+            let mut esc_was_down = false;
+            let mut last_esc_tap: Option<Instant> = None;
+
             loop {
                 std::thread::sleep(Duration::from_millis(25));
+                if LIVE_MODE_ACTIVE.load(Ordering::Relaxed) {
+                    let esc_now = win32::is_vk_down(0x1B);
+                    if esc_now && !esc_was_down {
+                        let now = Instant::now();
+                        if let Some(prev) = last_esc_tap {
+                            if now.duration_since(prev) <= Duration::from_millis(450) {
+                                last_esc_tap = None;
+                                LIVE_ABORT_FLAG.store(true, Ordering::SeqCst);
+                                if let Ok(mut slot) = LAST_SCRIPTED_CURSOR.lock() {
+                                    *slot = None;
+                                }
+                                let _ = handle.emit("kibo-live-kill", "double_esc");
+                            } else {
+                                last_esc_tap = Some(now);
+                            }
+                        } else {
+                            last_esc_tap = Some(now);
+                        }
+                    }
+                    esc_was_down = esc_now;
+                } else {
+                    esc_was_down = false;
+                    last_esc_tap = None;
+                }
                 let cfg = SHORTCUTS.lock().map(|s| s.clone()).unwrap_or_default();
                 let in_game = GAME_ACTIVE.lock().map(|g| g.is_some()).unwrap_or(false);
                 let blocked_globally = cfg.paused_all || (cfg.gaming_shield && in_game);
@@ -1581,7 +1839,9 @@ fn start_background_watchers(app: AppHandle) {
                 if proc_low == "kibo" || title_low.contains("kibo settings") {
                     continue;
                 }
-                if !info.proc_name.is_empty() {
+                if !info.proc_name.is_empty()
+                    && !win32::is_shell_or_desktop_window(&info.proc_name, &info.class_name)
+                {
                     if let Ok(mut last_win) = LAST_NON_KIBO_WINDOW.lock() {
                         *last_win = (info.proc_name.clone(), info.title.clone(), info.hwnd_raw);
                     }
@@ -1726,6 +1986,12 @@ pub fn run() {
                 // Emit desktop-clicked-outside on focus loss AND forward native Windows OLE DragDrop events with real file paths
                 let win_handle = handle.clone();
                 win.on_window_event(move |event| match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        // Prevent accidental Alt+F4 / system close from terminating Kibo while Live Mode is running
+                        if !APP_QUITTING.load(Ordering::Relaxed) {
+                            api.prevent_close();
+                        }
+                    }
                     tauri::WindowEvent::Focused(true) => {
                         if let Some(main_win) = win_handle.get_webview_window("main") {
                             if !main_win.is_minimized().unwrap_or(false) {
@@ -1876,7 +2142,10 @@ pub fn run() {
                             }
                         }
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        APP_QUITTING.store(true, Ordering::SeqCst);
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -1946,11 +2215,16 @@ pub fn run() {
             read_clipboard_text,
             write_clipboard_text,
             capture_screen,
+            capture_live_frame,
+            set_live_mode_active,
             capture_glass_backdrop,
             type_text,
             scan_ui_elements,
             execute_ui_action,
+            draw_screen_strokes,
             open_app,
+            close_app,
+            switch_window,
             get_installed_apps,
             open_url,
             export_chrome_extension,

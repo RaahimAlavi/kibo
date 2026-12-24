@@ -195,6 +195,35 @@ export function savePersistentUserMemory(patch: { userName?: string; fact?: stri
   } catch (_) {}
 }
 
+export function forgetPersistentUserMemory(keyword: string): { removed: number; remaining: number } {
+  if (typeof window === 'undefined') return { removed: 0, remaining: 0 };
+  const q = String(keyword || '').trim().toLowerCase();
+  if (!q) return { removed: 0, remaining: 0 };
+  try {
+    const rawFacts = localStorage.getItem('kibo_user_memory');
+    let facts: string[] = [];
+    if (rawFacts) {
+      try {
+        const parsed = JSON.parse(rawFacts);
+        if (Array.isArray(parsed)) facts = parsed;
+      } catch (_) {}
+    }
+    const before = facts.length;
+    const next =
+      q === 'all' || q === 'everything' || q === 'all facts'
+        ? []
+        : facts.filter((f) => !String(f).toLowerCase().includes(q));
+    const removed = before - next.length;
+    if (removed > 0) {
+      localStorage.setItem('kibo_user_memory', JSON.stringify(next));
+      (window as any).kiboAPI?.saveStoredSettings?.({ kibo_user_memory: JSON.stringify(next) });
+    }
+    return { removed, remaining: next.length };
+  } catch (_) {
+    return { removed: 0, remaining: 0 };
+  }
+}
+
 export function extractAndSaveUserMemoryFromInput(userPrompt: string): { extractedName?: string } {
   if (!userPrompt) return {};
   const text = userPrompt.trim();

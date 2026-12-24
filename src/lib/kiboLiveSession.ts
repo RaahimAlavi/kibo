@@ -1,0 +1,1702 @@
+// src/lib/kiboLiveSession.ts
+// Zero-lag, silent-first Live Mode: clean final replies (zero thought leakage), voice-customizable UI, 1M-TPM stability
+
+import { findTargetOnScreen } from './screenPointerFinder';
+import {
+  savePersistentUserMemory,
+  forgetPersistentUserMemory,
+  getUserMemoryPromptBlock,
+} from './gemini';
+
+export type KiboLiveMode = 'guide' | 'copilot';
+export type KiboLiveStatus =
+  | 'idle'
+  | 'connecting'
+  | 'listening'
+  | 'responding'
+  | 'acting'
+  | 'error';
+
+export type LiveBoxPosition =
+  | 'notch'
+  | 'bottom'
+  | 'top-right'
+  | 'top-left'
+  | 'bottom-right'
+  | 'cursor';
+
+export interface LiveUiConfig {
+  position: LiveBoxPosition;
+  widthPx: number;
+  fontSizePx: number;
+  durationSec: number; // 0 = persist until next reply or cleared
+}
+
+export const DEFAULT_LIVE_UI_CONFIG: LiveUiConfig = {
+  position: 'notch',
+  widthPx: 400,
+  fontSizePx: 13.5,
+  durationSec: 10,
+};
+
+export function loadLiveUiConfig(): LiveUiConfig {
+  try {
+    const raw = localStorage.getItem('kibo_live_ui_config');
+    if (raw) {
+      const p = JSON.parse(raw);
+      return {
+        position: ['notch', 'bottom', 'top-right', 'top-left', 'bottom-right', 'cursor'].includes(p.position)
+          ? p.position
+          : 'notch',
+        widthPx: Math.max(240, Math.min(780, Number(p.widthPx) || 400)),
+        fontSizePx: Math.max(11, Math.min(24, Number(p.fontSizePx) || 13.5)),
+        durationSec: Math.max(0, Math.min(60, typeof p.durationSec === 'number' ? p.durationSec : 10)),
+      };
+    }
+  } catch (_) {}
+  return { ...DEFAULT_LIVE_UI_CONFIG };
+}
+
+export interface LiveScreenBox {
+  id: string;
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+  title?: string;
+  text: string;
+  kind: 'note' | 'pin' | 'action';
+  hasRect?: boolean;
+  ts: number;
+}
+
+export interface KiboLiveState {
+  active: boolean;
+  status: KiboLiveStatus;
+  mode: KiboLiveMode;
+  micMuted: boolean;
+  screenEnabled: boolean;
+  activeModel: string;
+  replyText: string;
+  lastAction: string;
+  framesSent: number;
+  error: string | null;
+  boxes: LiveScreenBox[];
+  uiConfig: LiveUiConfig;
+}
+
+export interface KiboLiveStartOptions {
+  apiKey: string;
+  mode: KiboLiveMode;
+  userName?: string;
+  micDeviceId?: string;
+  onStateChange: (state: KiboLiveState) => void;
+  onCustomizeApp?: (patch: { notchStyle?: 'classic' | 'floating'; glassEnabled?: boolean; autoTuck?: boolean }) => void;
+}
+
+// Prioritize 1,000,000 TPM model first so Free-Tier keys run smoothly without 65K TPM drops.
+const LIVE_MODELS = [
+  'models/gemini-2.5-flash-native-audio-latest',
+  'models/gemini-4-live',
+  'models/gemini-3.8-live',
+  'models/gemini-3.1-flash-live-preview',
+];
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function downsampleTo16kPcm(floatSamples: Float32Array, inputRate: number): Int16Array {
+  if (inputRate === 16000) {
+    const out = new Int16Array(floatSamples.length);
+    for (let i = 0; i < floatSamples.length; i++) {
+      const s = Math.max(-1, Math.min(1, floatSamples[i]));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    return out;
+  }
+  const ratio = inputRate / 16000;
+  const outLen = Math.max(1, Math.floor(floatSamples.length / ratio));
+  const out = new Int16Array(outLen);
+  let offsetResult = 0;
+  let offsetBuffer = 0;
+  while (offsetResult < outLen) {
+    const nextOffsetBuffer = Math.min(floatSamples.length, Math.round((offsetResult + 1) * ratio));
+    let accum = 0;
+    let count = 0;
+    for (let i = offsetBuffer; i < nextOffsetBuffer; i++) {
+      accum += floatSamples[i];
+      count++;
+    }
+    const sample = count > 0 ? accum / count : 0;
+    const clamped = Math.max(-1, Math.min(1, sample));
+    out[offsetResult] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+    offsetResult++;
+    offsetBuffer = nextOffsetBuffer;
+  }
+  return out;
+}
+
+function buildLiveToolDeclarations() {
+  return [
+    {
+      functionDeclarations: [
+        {
+          name: 'customize_kibo',
+          description:
+            'Customize Kibo Live UI or appearance directly when the user asks (e.g. "make the text box larger", "make the font bigger", "move the box to the bottom", "put it in the top right", "make it follow my mouse", "dock it under the notch", "keep replies on screen longer", "switch to floating notch", "switch to guide mode").',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              sizePreset: {
+                type: 'STRING',
+                enum: ['smaller', 'larger', 'compact', 'medium', 'large', 'xlarge', 'reset'],
+                description: 'Adjust the reply text box width and font size',
+              },
+              widthPx: { type: 'NUMBER', description: 'Optional exact width in px (240-780)' },
+              fontSizePx: { type: 'NUMBER', description: 'Optional exact font size in px (11-24)' },
+              position: {
+                type: 'STRING',
+                enum: ['notch', 'bottom', 'top-right', 'top-left', 'bottom-right', 'cursor'],
+                description: 'Where Kibo Live reply box sits on screen (default "notch")',
+              },
+              durationSec: {
+                type: 'NUMBER',
+                description: 'Seconds reply stays visible before hiding (0 = stay until next reply)',
+              },
+              mode: {
+                type: 'STRING',
+                enum: ['copilot', 'guide'],
+                description: 'Switch between Co-Pilot and Guide Only mode',
+              },
+              notchStyle: {
+                type: 'STRING',
+                enum: ['classic', 'floating'],
+                description: 'Change Kibo notch style',
+              },
+              glassEnabled: {
+                type: 'BOOLEAN',
+                description: 'Toggle frosted glass on Kibo notch',
+              },
+            },
+          },
+        },
+        {
+          name: 'pin_screen_note',
+          description:
+            'ONLY call when the user EXPLICITLY asks to point at a button ("show me where X is") or pin notes/checklists onto the screen. NEVER call for normal replies or action confirmations.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              text: { type: 'STRING', description: 'Concise text inside the pinned note' },
+              title: { type: 'STRING', description: 'Optional short 1-3 word heading' },
+              target: { type: 'STRING', description: 'Optional exact visible UI label to frame' },
+              xNorm: { type: 'NUMBER', description: 'Optional screen X (0-1000)' },
+              yNorm: { type: 'NUMBER', description: 'Optional screen Y (0-1000)' },
+              keepExisting: {
+                type: 'BOOLEAN',
+                description: 'Default false. Set true only when placing multiple notes together.',
+              },
+            },
+            required: ['text'],
+          },
+        },
+        {
+          name: 'clear_screen_notes',
+          description: 'Clear all pinned note boxes from the screen.',
+          parameters: { type: 'OBJECT', properties: {} },
+        },
+        {
+          name: 'open_app_or_url',
+          description: 'Open a Windows app (e.g. "chrome", "spotify", "discord", "paint", "task manager", "notepad", "vscode") or an https:// URL.',
+          parameters: {
+            type: 'OBJECT',
+            properties: { target: { type: 'STRING' } },
+            required: ['target'],
+          },
+        },
+        {
+          name: 'close_app',
+          description:
+            'Safely close a desktop app or window (e.g. "task manager", "notepad", "discord", "chrome", "paint", or "active"). Always use this instead of Alt+F4.',
+          parameters: {
+            type: 'OBJECT',
+            properties: { appName: { type: 'STRING' } },
+            required: ['appName'],
+          },
+        },
+        {
+          name: 'switch_window',
+          description: 'Bring an already-open desktop window to the front (e.g. "discord", "chrome", "whatsapp", "paint").',
+          parameters: {
+            type: 'OBJECT',
+            properties: { appName: { type: 'STRING' } },
+            required: ['appName'],
+          },
+        },
+        {
+          name: 'click_on_screen',
+          description:
+            'Click, double-click, or right-click a visible UI element in Co-Pilot mode. ALWAYS pass both target label AND visual xNorm/yNorm (0-1000) for the exact element inside the intended window so duplicate desktop icons are never clicked by mistake.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              target: { type: 'STRING' },
+              action: { type: 'STRING', enum: ['click', 'double_click', 'right_click'] },
+              xNorm: { type: 'NUMBER', description: 'Visual center X (0-1000) of the element you see on screen' },
+              yNorm: { type: 'NUMBER', description: 'Visual center Y (0-1000) of the element you see on screen' },
+            },
+            required: ['target', 'xNorm', 'yNorm'],
+          },
+        },
+        {
+          name: 'type_on_screen',
+          description: 'Type text into an input field in Co-Pilot mode.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              text: { type: 'STRING' },
+              target: { type: 'STRING' },
+              pressEnter: { type: 'BOOLEAN' },
+              xNorm: { type: 'NUMBER' },
+              yNorm: { type: 'NUMBER' },
+            },
+            required: ['text'],
+          },
+        },
+        {
+          name: 'scroll_screen',
+          description: 'Scroll the active window up or down in Co-Pilot mode.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              direction: { type: 'STRING', enum: ['up', 'down'] },
+              amount: { type: 'NUMBER' },
+            },
+            required: ['direction'],
+          },
+        },
+        {
+          name: 'drag_mouse',
+          description: 'Drag the mouse with left button held from (fromXNorm, fromYNorm) to (toXNorm, toYNorm) in 0-1000 space.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              fromXNorm: { type: 'NUMBER' },
+              fromYNorm: { type: 'NUMBER' },
+              toXNorm: { type: 'NUMBER' },
+              toYNorm: { type: 'NUMBER' },
+            },
+            required: ['fromXNorm', 'fromYNorm', 'toXNorm', 'toYNorm'],
+          },
+        },
+        {
+          name: 'draw_strokes',
+          description:
+            'Draw smooth shapes or sketches directly on MS Paint, Figma, or whiteboards using 0-1000 normalized screen coords inside the visible canvas.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              description: { type: 'STRING' },
+              strokes: {
+                type: 'ARRAY',
+                items: {
+                  type: 'OBJECT',
+                  properties: {
+                    shape: {
+                      type: 'STRING',
+                      enum: ['freehand', 'circle', 'arc', 'rect', 'triangle', 'star', 'heart', 'line'],
+                    },
+                    cx: { type: 'NUMBER' },
+                    cy: { type: 'NUMBER' },
+                    r: { type: 'NUMBER' },
+                    startDeg: { type: 'NUMBER' },
+                    endDeg: { type: 'NUMBER' },
+                    x1: { type: 'NUMBER' },
+                    y1: { type: 'NUMBER' },
+                    x2: { type: 'NUMBER' },
+                    y2: { type: 'NUMBER' },
+                    points: {
+                      type: 'ARRAY',
+                      items: {
+                        type: 'OBJECT',
+                        properties: { x: { type: 'NUMBER' }, y: { type: 'NUMBER' } },
+                        required: ['x', 'y'],
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            required: ['strokes'],
+          },
+        },
+        {
+          name: 'press_shortcut',
+          description: 'Press a safe keyboard shortcut (e.g. "ctrl+t", "ctrl+l", "ctrl+z", "enter", "f5"). Never use Alt+F4.',
+          parameters: {
+            type: 'OBJECT',
+            properties: { keys: { type: 'STRING' } },
+            required: ['keys'],
+          },
+        },
+        {
+          name: 'control_media',
+          description: 'Control music playback (playpause, next, prev) or master volume (0-100).',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              action: { type: 'STRING', enum: ['playpause', 'next', 'prev', 'set_volume'] },
+              volume: { type: 'NUMBER' },
+            },
+            required: ['action'],
+          },
+        },
+        {
+          name: 'send_discord_or_slack',
+          description: 'Send a message via connected Discord Bot or Slack. Confirm first unless explicitly instructed.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              platform: { type: 'STRING', enum: ['discord', 'slack'] },
+              channelOrUser: { type: 'STRING' },
+              serverName: { type: 'STRING' },
+              message: { type: 'STRING' },
+            },
+            required: ['platform', 'channelOrUser', 'message'],
+          },
+        },
+        {
+          name: 'send_email',
+          description: 'Send or draft an email via connected Gmail. Confirm before sending.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              recipient: { type: 'STRING' },
+              subject: { type: 'STRING' },
+              body: { type: 'STRING' },
+              mode: { type: 'STRING', enum: ['send', 'draft'] },
+            },
+            required: ['recipient', 'subject', 'body'],
+          },
+        },
+        {
+          name: 'remember_fact',
+          description:
+            'Save a persistent fact, preference, profile name, contact, or the user name locally across sessions whenever the user asks you to remember something or introduces their name.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              fact: {
+                type: 'STRING',
+                description: 'Short clear fact to remember (e.g. "User Chrome profile is Visual", "User prefers dark themes")',
+              },
+              userName: {
+                type: 'STRING',
+                description: 'Optional user first name ONLY if the user explicitly stated their name',
+              },
+            },
+          },
+        },
+        {
+          name: 'forget_fact',
+          description:
+            'Remove saved persistent memory fact(s) matching a keyword (or "all" to clear all saved facts) when the user asks you to forget something.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              keyword: {
+                type: 'STRING',
+                description: 'Keyword from the fact to forget (e.g. "chrome profile", "movie", or "all")',
+              },
+            },
+            required: ['keyword'],
+          },
+        },
+      ],
+    },
+  ];
+}
+
+interface UIElementLite {
+  label: string;
+  role: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  source?: string;
+}
+
+function matchLocalElement(
+  target: string,
+  elements: UIElementLite[],
+  hintPos?: { x: number; y: number } | null
+): UIElementLite | null {
+  const q = String(target || '')
+    .toLowerCase()
+    .replace(/^(?:the|a|an)\s+/i, '')
+    .replace(/\s+(?:button|icon|tab|link|item|field|box|input|profile|card)$/i, '')
+    .trim();
+  if (!q) return null;
+
+  let best: UIElementLite | null = null;
+  let bestScore = 0;
+
+  for (const el of elements) {
+    const lbl = String(el.label || '').toLowerCase().trim();
+    if (!lbl) continue;
+    let score = 0;
+    if (lbl === q) score = 100;
+    else if (lbl.startsWith(q + ' ') || lbl.endsWith(' ' + q)) score = 74;
+    else if (lbl.startsWith(q) || q.startsWith(lbl)) score = 68 - Math.min(20, Math.abs(lbl.length - q.length));
+    else if (lbl.includes(q)) score = 56 - Math.min(25, Math.abs(lbl.length - q.length));
+    else if (q.length >= 4 && q.includes(lbl) && lbl.length >= 3) score = 45;
+    else continue;
+
+    if (el.source === 'uia') score += 8;
+    const role = String(el.role || '').toLowerCase();
+    if (['button', 'edit', 'hyperlink', 'tab', 'menuitem', 'listitem'].includes(role)) {
+      score += 6;
+    }
+
+    // Spatial fusion: when Gemini provided visual (xNorm, yNorm), strongly prefer elements near
+    // that location and reject far-away duplicate labels (e.g. desktop icon "Visual - Chrome" vs Chrome profile "Visual")!
+    if (hintPos) {
+      const dist = Math.hypot(el.x - hintPos.x, el.y - hintPos.y);
+      if (dist <= 130) score += 45;
+      else if (dist <= 260) score += 22;
+      else if (dist <= 360) score -= 10;
+      else score -= 65;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = el;
+    }
+  }
+  const minThreshold = hintPos ? 60 : 45;
+  return bestScore >= minThreshold ? best : null;
+}
+
+export class KiboLiveSession {
+  private ws: WebSocket | null = null;
+  private micStream: MediaStream | null = null;
+  private micCtx: AudioContext | null = null;
+  private micProcessor: ScriptProcessorNode | null = null;
+  private screenTimer: ReturnType<typeof setInterval> | null = null;
+  private replyClearTimer: ReturnType<typeof setTimeout> | null = null;
+  private actionBadgeTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastScreenHash: string | null = null;
+  private lastScreenSize = { w: 1920, h: 1080 };
+  private lastCursorPos = { x: 960, y: 420 };
+  private forceNextFrame = true;
+  private userJustSpokeAt = 0;
+  private apiKey = '';
+  private userName = '';
+  private controlAborted = false;
+  private turnReplyStarted = false;
+  private reconnecting = false;
+  private reconnectAttempts = 0;
+  private boxSeq = 0;
+  private onStateChange: ((state: KiboLiveState) => void) | null = null;
+  private onCustomizeApp: KiboLiveStartOptions['onCustomizeApp'] | null = null;
+
+  private state: KiboLiveState = {
+    active: false,
+    status: 'idle',
+    mode: 'copilot',
+    micMuted: false,
+    screenEnabled: true,
+    activeModel: '',
+    replyText: '',
+    lastAction: '',
+    framesSent: 0,
+    error: null,
+    boxes: [],
+    uiConfig: loadLiveUiConfig(),
+  };
+
+  private emit(patch: Partial<KiboLiveState>) {
+    this.state = { ...this.state, ...patch };
+    this.onStateChange?.(this.state);
+  }
+
+  public getState(): KiboLiveState {
+    return this.state;
+  }
+
+  public updateCursorPos(x: number, y: number) {
+    this.lastCursorPos = { x, y };
+  }
+
+  public updateUiConfig(patch: Partial<LiveUiConfig>) {
+    const next: LiveUiConfig = {
+      position: patch.position || this.state.uiConfig.position,
+      widthPx: Math.max(240, Math.min(780, Math.round(patch.widthPx ?? this.state.uiConfig.widthPx))),
+      fontSizePx: Math.max(
+        11,
+        Math.min(24, Math.round((patch.fontSizePx ?? this.state.uiConfig.fontSizePx) * 2) / 2)
+      ),
+      durationSec: Math.max(0, Math.min(60, Math.round(patch.durationSec ?? this.state.uiConfig.durationSec))),
+    };
+    try {
+      localStorage.setItem('kibo_live_ui_config', JSON.stringify(next));
+    } catch (_) {}
+    if (this.state.active) {
+      (window as any).kiboAPI?.setLiveModeActive?.(true, next.position === 'cursor');
+    }
+    this.emit({ uiConfig: next });
+    return next;
+  }
+
+  private setActionToast(label: string, ms = 3800) {
+    if (this.actionBadgeTimer) clearTimeout(this.actionBadgeTimer);
+    this.emit({ lastAction: label });
+    if (ms > 0) {
+      this.actionBadgeTimer = setTimeout(() => {
+        this.emit({ lastAction: '' });
+      }, ms);
+    }
+  }
+
+  public setMode(mode: KiboLiveMode) {
+    this.controlAborted = false;
+    this.setActionToast(mode === 'copilot' ? 'Co-Pilot active' : 'Guide only', 2400);
+    this.emit({ mode });
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          clientContent: {
+            turns: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text:
+                      mode === 'copilot'
+                        ? '[MODE] CO-PILOT active.'
+                        : '[MODE] GUIDE ONLY active. Do not click, type, or close apps.',
+                  },
+                ],
+              },
+            ],
+            turnComplete: false,
+          },
+        })
+      );
+    }
+  }
+
+  public setMicMuted(muted: boolean) {
+    this.emit({ micMuted: muted });
+  }
+
+  public setScreenEnabled(enabled: boolean) {
+    this.forceNextFrame = enabled;
+    this.emit({ screenEnabled: enabled });
+  }
+
+  public clearBoxes() {
+    this.emit({ boxes: [], replyText: '' });
+  }
+
+  public abortControl(reason = 'manual_stop') {
+    this.controlAborted = true;
+    const label =
+      reason === 'double_esc'
+        ? 'Paused via Double-Esc (Guide only)'
+        : reason === 'mouse_override'
+        ? 'Mouse takeover (Guide only)'
+        : 'Control paused (Guide only)';
+    this.emit({
+      mode: 'guide',
+      status: this.state.active ? 'listening' : 'idle',
+      replyText: label,
+    });
+    this.scheduleReplyClear(3500);
+  }
+
+  private scheduleReplyClear(msOverride?: number) {
+    if (this.replyClearTimer) clearTimeout(this.replyClearTimer);
+    const ms =
+      typeof msOverride === 'number'
+        ? msOverride
+        : this.state.uiConfig.durationSec === 0
+        ? 0
+        : this.state.uiConfig.durationSec * 1000;
+    if (ms <= 0) return;
+    this.replyClearTimer = setTimeout(() => {
+      this.emit({ replyText: '' });
+    }, ms);
+  }
+
+  public async start(opts: KiboLiveStartOptions): Promise<boolean> {
+    await this.stop();
+
+    this.apiKey = (opts.apiKey || '').trim();
+    this.userName = opts.userName || '';
+    this.onStateChange = opts.onStateChange;
+    this.onCustomizeApp = opts.onCustomizeApp || null;
+    this.lastScreenHash = null;
+    this.forceNextFrame = true;
+    this.controlAborted = false;
+    this.turnReplyStarted = false;
+    this.reconnecting = false;
+    this.reconnectAttempts = 0;
+
+    const uiConfig = loadLiveUiConfig();
+
+    if (!this.apiKey) {
+      this.emit({
+        active: false,
+        status: 'error',
+        error: 'Add your Gemini API key in Settings -> Account first.',
+        uiConfig,
+      });
+      return false;
+    }
+
+    this.emit({
+      active: true,
+      status: 'connecting',
+      mode: opts.mode,
+      micMuted: false,
+      screenEnabled: true,
+      replyText: '',
+      lastAction: 'Connecting...',
+      framesSent: 0,
+      error: null,
+      boxes: [],
+      uiConfig,
+    });
+
+    (window as any).kiboAPI?.setLiveModeActive?.(true, uiConfig.position === 'cursor');
+
+    const connected = await this.connectWithFallback(this.userName);
+    if (!connected) {
+      (window as any).kiboAPI?.setLiveModeActive?.(false, false);
+      this.emit({
+        active: false,
+        status: 'error',
+        replyText: '',
+        lastAction: '',
+        error: 'Could not connect to Gemini Live. Check your Gemini API key or rate limit.',
+      });
+      return false;
+    }
+
+    const micOk = await this.startMicrophone(opts.micDeviceId);
+    if (!micOk) {
+      await this.stop();
+      this.emit({
+        active: false,
+        status: 'error',
+        error: 'Microphone permission denied or unavailable.',
+      });
+      return false;
+    }
+
+    this.startScreenLoop();
+    this.emit({
+      status: 'listening',
+      lastAction: '',
+    });
+    return true;
+  }
+
+  private async connectWithFallback(userName: string, skipModel?: string): Promise<boolean> {
+    const memoryBlock = getUserMemoryPromptBlock();
+    const sysInstruction = [
+      `You are Kibo in Silent Live Mode on Windows.`,
+      userName ? `User name: ${userName}.` : '',
+      `You see live screen frames and hear the user speak. Your reply is displayed as clean text inside Kibo's notch card.`,
+      `RULES:`,
+      `1. Reply naturally and concisely (1-2 short sentences). Never narrate your internal reasoning or meta-commentary.`,
+      `2. NEVER call pin_screen_note for normal replies or action confirmations. ONLY call pin_screen_note if the user explicitly asks to point out a button or pin notes on screen.`,
+      `3. If the user asks to customize Kibo or the Live box (e.g. "make the text box larger", "make the font bigger", "move it to the bottom / top right / follow cursor", "keep replies visible longer", "switch to floating notch", "switch to guide mode"), call customize_kibo immediately!`,
+      `4. In Co-Pilot mode, execute PC actions right away:`,
+      `   - Close app/window -> close_app(appName) (NEVER Alt+F4). Pass "active" to close the front window, or the app name like "chrome", "notepad", "discord".`,
+      `   - Switch open window -> switch_window(appName).`,
+      `   - Open app or URL -> open_app_or_url(target).`,
+      `   - Click/type/scroll/drag/shortcut -> click_on_screen (ALWAYS pass visual xNorm & yNorm 0-1000!) / type_on_screen / scroll_screen / drag_mouse / press_shortcut.`,
+      `   - Draw in Paint/Figma/whiteboard -> draw_strokes.`,
+      `5. HONESTY RULE: If any tool returns ok: false or success: false, NEVER say you did it! Briefly tell the user it failed and why.`,
+      `6. MEMORY: Use remember_fact when the user asks you to remember a preference, profile, or detail (or states their name), and forget_fact when they ask you to forget something.`,
+      `7. Ask confirmation before sending emails or Discord/Slack messages unless explicitly confirmed.`,
+      memoryBlock ? memoryBlock.trim() : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const candidateModels = skipModel
+      ? [...LIVE_MODELS.filter((m) => m !== skipModel), skipModel]
+      : LIVE_MODELS;
+
+    for (const model of candidateModels) {
+      const ok = await new Promise<boolean>((resolve) => {
+        let settled = false;
+        const url = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(
+          this.apiKey
+        )}`;
+
+        let ws: WebSocket;
+        try {
+          ws = new WebSocket(url);
+        } catch {
+          return resolve(false);
+        }
+
+        const timeout = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            try {
+              ws.close();
+            } catch {}
+            resolve(false);
+          }
+        }, 6500);
+
+        ws.onopen = () => {
+          try {
+            ws.send(
+              JSON.stringify({
+                setup: {
+                  model,
+                  generationConfig: {
+                    responseModalities: ['AUDIO'],
+                    speechConfig: {
+                      voiceConfig: {
+                        prebuiltVoiceConfig: {
+                          voiceName: 'Aoede',
+                        },
+                      },
+                    },
+                  },
+                  // Intentionally omit inputAudioTranscription so we don't echo what the user said
+                  outputAudioTranscription: {},
+                  systemInstruction: {
+                    parts: [{ text: sysInstruction }],
+                  },
+                  tools: buildLiveToolDeclarations(),
+                },
+              })
+            );
+          } catch {
+            clearTimeout(timeout);
+            if (!settled) {
+              settled = true;
+              resolve(false);
+            }
+          }
+        };
+
+        ws.onmessage = async (ev) => {
+          try {
+            const raw =
+              typeof ev.data === 'string'
+                ? ev.data
+                : ev.data instanceof Blob
+                ? await ev.data.text()
+                : '';
+            if (!raw) return;
+            const msg = JSON.parse(raw);
+
+            if (!settled && msg.setupComplete) {
+              settled = true;
+              clearTimeout(timeout);
+              this.ws = ws;
+              this.reconnectAttempts = 0;
+              this.emit({ activeModel: model.replace('models/', '') });
+              resolve(true);
+              return;
+            }
+
+            if (!settled && msg.error) {
+              settled = true;
+              clearTimeout(timeout);
+              try {
+                ws.close();
+              } catch {}
+              resolve(false);
+              return;
+            }
+
+            this.handleServerMessage(msg);
+          } catch (_) {}
+        };
+
+        ws.onclose = (ev) => {
+          clearTimeout(timeout);
+          if (!settled) {
+            settled = true;
+            resolve(false);
+          } else if (this.ws === ws && this.state.active && ev.code !== 1000) {
+            this.ws = null;
+            if (!this.reconnecting && this.reconnectAttempts < 3) {
+              this.reconnecting = true;
+              this.reconnectAttempts += 1;
+              this.setActionToast('Reconnecting...', 2500);
+              setTimeout(async () => {
+                if (!this.state.active) {
+                  this.reconnecting = false;
+                  return;
+                }
+                const recovered = await this.connectWithFallback(this.userName, model);
+                this.reconnecting = false;
+                if (recovered) {
+                  this.forceNextFrame = true;
+                  this.emit({ status: 'listening', error: null });
+                  this.setActionToast('', 0);
+                } else {
+                  const reason = ev.reason || `Live stream closed (${ev.code})`;
+                  await this.stop();
+                  this.emit({ status: 'error', error: reason });
+                }
+              }, 600);
+            } else {
+              const reason = ev.reason || `Live stream closed (${ev.code})`;
+              this.stop().then(() => {
+                this.emit({ status: 'error', error: reason });
+              });
+            }
+          }
+        };
+
+        ws.onerror = () => {
+          clearTimeout(timeout);
+          if (!settled) {
+            settled = true;
+            resolve(false);
+          }
+        };
+      });
+
+      if (ok) return true;
+    }
+
+    return false;
+  }
+
+  private async startMicrophone(micDeviceId?: string): Promise<boolean> {
+    try {
+      const audioConstraints: MediaTrackConstraints = {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+        sampleRate: 16000,
+      };
+      if (micDeviceId && micDeviceId !== 'default') {
+        audioConstraints.deviceId = { ideal: micDeviceId };
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+      this.micStream = stream;
+
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      const ctx = new AudioCtx();
+      this.micCtx = ctx;
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {});
+      }
+
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      this.micProcessor = processor;
+
+      const zeroGain = ctx.createGain();
+      zeroGain.gain.value = 0;
+
+      processor.onaudioprocess = (e) => {
+        if (!this.state.active || this.state.micMuted) return;
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+
+        const input = e.inputBuffer.getChannelData(0);
+        let sumSq = 0;
+        for (let i = 0; i < input.length; i++) {
+          sumSq += input[i] * input[i];
+        }
+        const rms = Math.sqrt(sumSq / input.length);
+        const now = performance.now();
+        if (rms > 0.022) {
+          if (now - this.userJustSpokeAt > 2500) {
+            this.forceNextFrame = true;
+          }
+          this.userJustSpokeAt = now;
+        }
+
+        const pcm16 = downsampleTo16kPcm(input, ctx.sampleRate);
+        const base64 = bytesToBase64(new Uint8Array(pcm16.buffer));
+        try {
+          this.ws.send(
+            JSON.stringify({
+              realtimeInput: {
+                audio: {
+                  mimeType: 'audio/pcm;rate=16000',
+                  data: base64,
+                },
+              },
+            })
+          );
+        } catch (_) {}
+      };
+
+      source.connect(processor);
+      processor.connect(zeroGain);
+      zeroGain.connect(ctx.destination);
+      return true;
+    } catch (err) {
+      console.warn('[KiboLive] Mic start failed:', err);
+      return false;
+    }
+  }
+
+  private startScreenLoop() {
+    if (this.screenTimer) clearInterval(this.screenTimer);
+    let inFlight = false;
+
+    const tick = async () => {
+      if (inFlight || !this.state.active || !this.state.screenEnabled) return;
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      const api = (window as any).kiboAPI;
+      if (!api?.captureLiveFrame) return;
+
+      inFlight = true;
+      try {
+        const force = this.forceNextFrame;
+        this.forceNextFrame = false;
+        const frame = await api.captureLiveFrame(this.lastScreenHash, force);
+        if (frame?.ok) {
+          if (frame.screenWidth && frame.screenHeight) {
+            this.lastScreenSize = { w: frame.screenWidth, h: frame.screenHeight };
+          }
+          if (frame.hash) {
+            this.lastScreenHash = String(frame.hash);
+          }
+          if (!frame.unchanged && frame.base64 && this.ws && this.ws.readyState === WebSocket.OPEN) {
+            this.ws.send(
+              JSON.stringify({
+                realtimeInput: {
+                  video: {
+                    mimeType: 'image/jpeg',
+                    data: frame.base64,
+                  },
+                },
+              })
+            );
+            this.emit({ framesSent: this.state.framesSent + 1 });
+          }
+        }
+      } catch (_) {
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    tick();
+    this.screenTimer = setInterval(tick, 1600);
+  }
+
+  private async handleServerMessage(msg: any) {
+    if (msg?.serverContent?.interrupted) {
+      this.turnReplyStarted = false;
+      this.emit({ status: 'listening' });
+    }
+
+    // STRICTLY read outputTranscription.text (clean final spoken reply ONLY).
+    // On Gemini 2.5 Native Audio models, modelTurn.parts[].text contains internal chain-of-thought
+    // reasoning ("**Crafting a friendly reply** I realize I'm in silent mode..."), so we NEVER read it.
+    const rawOut = msg?.serverContent?.outputTranscription?.text;
+    if (typeof rawOut === 'string' && rawOut.length > 0) {
+      const cleaned = rawOut.replace(/<noise>|<ctrl\d+>/gi, '');
+      if (cleaned.length > 0) {
+        if (this.replyClearTimer) {
+          clearTimeout(this.replyClearTimer);
+          this.replyClearTimer = null;
+        }
+        const nextReply = this.turnReplyStarted
+          ? (this.state.replyText + cleaned).slice(-600)
+          : cleaned.trimStart();
+        if (nextReply.trim().length > 0) {
+          this.turnReplyStarted = true;
+          this.emit({
+            status: 'responding',
+            replyText: nextReply,
+          });
+        }
+      }
+    }
+
+    if (msg?.serverContent?.turnComplete) {
+      this.turnReplyStarted = false;
+      this.emit({ status: 'listening' });
+      if (this.state.replyText) {
+        this.scheduleReplyClear();
+      }
+    }
+
+    const calls = msg?.toolCall?.functionCalls;
+    if (Array.isArray(calls) && calls.length > 0) {
+      this.emit({ status: 'acting' });
+      const responses: Array<{ id: string; name: string; response: any }> = [];
+      for (const call of calls) {
+        const result = await this.executeLiveTool(call.name, call.args || {});
+        responses.push({
+          id: call.id,
+          name: call.name,
+          response: { result },
+        });
+      }
+      this.forceNextFrame = true;
+      // Push a fresh screen snapshot right away after actions settle so Gemini sees the true result
+      setTimeout(() => {
+        this.captureAndSendFrameNow();
+      }, 320);
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ toolResponse: { functionResponses: responses } }));
+      }
+      this.emit({ status: 'listening' });
+    }
+  }
+
+  private pushBox(box: Omit<LiveScreenBox, 'id' | 'ts'>, keepExisting: boolean, ephemeralMs?: number) {
+    const id = `box_${Date.now()}_${++this.boxSeq}`;
+    const fullBox: LiveScreenBox = { ...box, id, ts: Date.now() };
+    const nextBoxes = keepExisting
+      ? [...this.state.boxes.filter((b) => b.kind !== 'action'), fullBox].slice(-4)
+      : [fullBox];
+    this.emit({ boxes: nextBoxes });
+
+    if (ephemeralMs && ephemeralMs > 0) {
+      setTimeout(() => {
+        this.emit({
+          boxes: this.state.boxes.filter((b) => b.id !== id),
+        });
+      }, ephemeralMs);
+    }
+  }
+
+  private async captureAndSendFrameNow() {
+    if (!this.state.active || !this.state.screenEnabled) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const api = (window as any).kiboAPI;
+    if (!api?.captureLiveFrame) return;
+    try {
+      const frame = await api.captureLiveFrame(this.lastScreenHash, true);
+      if (frame?.ok) {
+        if (frame.screenWidth && frame.screenHeight) {
+          this.lastScreenSize = { w: frame.screenWidth, h: frame.screenHeight };
+        }
+        if (frame.hash) this.lastScreenHash = String(frame.hash);
+        if (frame.base64 && this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(
+            JSON.stringify({
+              realtimeInput: {
+                video: { mimeType: 'image/jpeg', data: frame.base64 },
+              },
+            })
+          );
+          this.emit({ framesSent: this.state.framesSent + 1 });
+        }
+      }
+    } catch (_) {}
+  }
+
+  private async resolveTargetBox(
+    target: string,
+    xNorm?: number,
+    yNorm?: number
+  ): Promise<{ x: number; y: number; w: number; h: number; label: string } | null> {
+    const api = (window as any).kiboAPI;
+    const sw = this.lastScreenSize.w || window.screen.width || 1920;
+    const sh = this.lastScreenSize.h || window.screen.height || 1080;
+
+    const hasValidHint =
+      typeof xNorm === 'number' &&
+      typeof yNorm === 'number' &&
+      Number.isFinite(xNorm) &&
+      Number.isFinite(yNorm) &&
+      xNorm >= 0 &&
+      xNorm <= 1000 &&
+      yNorm >= 0 &&
+      yNorm <= 1000;
+
+    const hintPos = hasValidHint
+      ? {
+          x: Math.round((xNorm! / 1000) * sw),
+          y: Math.round((yNorm! / 1000) * sh),
+        }
+      : null;
+
+    if (target && api?.scanUIElements) {
+      try {
+        const scan = await api.scanUIElements();
+        const elements: UIElementLite[] = scan?.elements || [];
+        const matched = matchLocalElement(target, elements, hintPos);
+        if (matched) {
+          return {
+            x: matched.x,
+            y: matched.y,
+            w: Math.max(28, matched.w),
+            h: Math.max(22, matched.h),
+            label: matched.label,
+          };
+        }
+      } catch (_) {}
+    }
+
+    // If Gemini pointed at a clear visual coordinate (e.g. Chrome Profile card, custom WebUI button,
+    // or canvas element that UIA doesn't expose), trust the visual coordinate instead of clicking a far-away label!
+    if (hintPos) {
+      return {
+        x: hintPos.x,
+        y: hintPos.y,
+        w: 64,
+        h: 36,
+        label: target || '',
+      };
+    }
+
+    if (target && this.apiKey) {
+      try {
+        const found = await findTargetOnScreen(target, this.apiKey);
+        if (found) {
+          return {
+            x: found.x,
+            y: found.y,
+            w: Math.max(36, found.width || 64),
+            h: Math.max(24, found.height || 30),
+            label: found.label || target,
+          };
+        }
+      } catch (_) {}
+    }
+
+    return null;
+  }
+
+  private async executeLiveTool(name: string, args: Record<string, any>): Promise<any> {
+    const api = (window as any).kiboAPI;
+
+    if (name === 'remember_fact') {
+      const fact = typeof args.fact === 'string' ? args.fact.trim() : '';
+      const newName = typeof args.userName === 'string' ? args.userName.trim() : '';
+      if (!fact && !newName) {
+        return { ok: false, error: 'Missing fact or userName to remember.' };
+      }
+      savePersistentUserMemory({
+        fact: fact || undefined,
+        userName: newName || undefined,
+      });
+      if (newName) this.userName = newName;
+      this.setActionToast('Saved to memory', 2400);
+      return { ok: true, savedFact: fact || undefined, savedName: newName || undefined };
+    }
+
+    if (name === 'forget_fact') {
+      const keyword = String(args.keyword || '').trim();
+      if (!keyword) return { ok: false, error: 'Missing keyword to forget.' };
+      const res = forgetPersistentUserMemory(keyword);
+      this.setActionToast(
+        res.removed > 0 ? `Forgot ${res.removed} item${res.removed === 1 ? '' : 's'}` : 'Nothing matched in memory',
+        2400
+      );
+      return { ok: true, removed: res.removed, remaining: res.remaining };
+    }
+
+    if (name === 'customize_kibo') {
+      const cur = this.state.uiConfig;
+      const patch: Partial<LiveUiConfig> = {};
+      const preset = String(args.sizePreset || '').toLowerCase();
+      if (preset === 'larger') {
+        patch.widthPx = Math.min(760, cur.widthPx + 110);
+        patch.fontSizePx = Math.min(22, cur.fontSizePx + 2);
+      } else if (preset === 'smaller') {
+        patch.widthPx = Math.max(240, cur.widthPx - 90);
+        patch.fontSizePx = Math.max(11, cur.fontSizePx - 2);
+      } else if (preset === 'compact') {
+        patch.widthPx = 280;
+        patch.fontSizePx = 12;
+      } else if (preset === 'medium') {
+        patch.widthPx = 400;
+        patch.fontSizePx = 13.5;
+      } else if (preset === 'large') {
+        patch.widthPx = 520;
+        patch.fontSizePx = 15;
+      } else if (preset === 'xlarge') {
+        patch.widthPx = 660;
+        patch.fontSizePx = 18;
+      } else if (preset === 'reset') {
+        Object.assign(patch, DEFAULT_LIVE_UI_CONFIG);
+      }
+      if (typeof args.widthPx === 'number') patch.widthPx = args.widthPx;
+      if (typeof args.fontSizePx === 'number') patch.fontSizePx = args.fontSizePx;
+      if (typeof args.durationSec === 'number') patch.durationSec = args.durationSec;
+      if (typeof args.position === 'string') {
+        const p = args.position as LiveBoxPosition;
+        if (['notch', 'bottom', 'top-right', 'top-left', 'bottom-right', 'cursor'].includes(p)) {
+          patch.position = p;
+        }
+      }
+      const updated = this.updateUiConfig(patch);
+
+      if (args.mode === 'copilot' || args.mode === 'guide') {
+        this.setMode(args.mode);
+      }
+      if (args.notchStyle === 'classic' || args.notchStyle === 'floating' || typeof args.glassEnabled === 'boolean') {
+        this.onCustomizeApp?.({
+          notchStyle: args.notchStyle === 'classic' || args.notchStyle === 'floating' ? args.notchStyle : undefined,
+          glassEnabled: typeof args.glassEnabled === 'boolean' ? args.glassEnabled : undefined,
+        });
+      }
+      this.setActionToast(`Updated UI (${updated.widthPx}px, ${updated.position})`, 2600);
+      return { ok: true, uiConfig: updated };
+    }
+
+    if (name === 'clear_screen_notes') {
+      this.clearBoxes();
+      return { ok: true };
+    }
+
+    if (name === 'pin_screen_note') {
+      const text = String(args.text || '').trim();
+      if (!text) return { ok: false, error: 'Missing text' };
+      const title = args.title ? String(args.title).trim() : undefined;
+      const target = args.target ? String(args.target).trim() : '';
+      const keepExisting = args.keepExisting === true;
+
+      if (target) {
+        const box = await this.resolveTargetBox(target, args.xNorm, args.yNorm);
+        if (box) {
+          this.pushBox(
+            {
+              x: box.x,
+              y: box.y,
+              width: box.w,
+              height: box.h,
+              title: title || box.label,
+              text,
+              kind: 'pin',
+              hasRect: true,
+            },
+            keepExisting
+          );
+          this.setActionToast(`Pinned: ${title || box.label}`, 2600);
+          return { ok: true, pinnedTo: box.label };
+        }
+      }
+
+      if (
+        typeof args.xNorm === 'number' &&
+        typeof args.yNorm === 'number' &&
+        Number.isFinite(args.xNorm) &&
+        Number.isFinite(args.yNorm)
+      ) {
+        const sw = this.lastScreenSize.w || window.screen.width || 1920;
+        const sh = this.lastScreenSize.h || window.screen.height || 1080;
+        this.pushBox(
+          {
+            x: Math.round((Math.max(0, Math.min(1000, args.xNorm)) / 1000) * sw),
+            y: Math.round((Math.max(0, Math.min(1000, args.yNorm)) / 1000) * sh),
+            title,
+            text,
+            kind: 'note',
+            hasRect: false,
+          },
+          keepExisting
+        );
+        this.setActionToast('Pinned note', 2200);
+        return { ok: true };
+      }
+
+      const existingCount = keepExisting ? this.state.boxes.filter((b) => b.kind === 'note').length : 0;
+      const sw = this.lastScreenSize.w || window.screen.width || 1920;
+      this.pushBox(
+        {
+          x: Math.round(sw - 310),
+          y: 72 + existingCount * 82,
+          title,
+          text,
+          kind: 'note',
+          hasRect: false,
+        },
+        keepExisting
+      );
+      this.setActionToast('Pinned note', 2200);
+      return { ok: true };
+    }
+
+    if (name === 'open_app_or_url') {
+      const target = String(args.target || '').trim();
+      if (!target) return { ok: false, error: 'Missing target' };
+      if (/^https?:\/\//i.test(target)) {
+        await api?.openUrl?.(target);
+      } else {
+        await api?.openApp?.(target);
+      }
+      this.setActionToast(`Opened ${target}`, 2800);
+      return { ok: true, opened: target };
+    }
+
+    if (name === 'switch_window') {
+      const appName = String(args.appName || '').trim();
+      if (!appName) return { ok: false, error: 'Missing appName' };
+      const res = await api?.switchWindow?.(appName);
+      if (res?.success) {
+        this.setActionToast(`Switched to ${appName}`, 2800);
+      }
+      return res || { ok: false, error: 'switchWindow unavailable' };
+    }
+
+    if (name === 'control_media') {
+      const act = String(args.action || 'playpause');
+      if (act === 'set_volume' && typeof args.volume === 'number') {
+        await api?.setVolume?.(Math.max(0, Math.min(100, Math.round(args.volume))));
+        this.setActionToast(`Volume ${Math.round(args.volume)}%`, 2200);
+        return { ok: true };
+      }
+      await api?.mediaControl?.(act);
+      this.setActionToast(`Media: ${act}`, 2200);
+      return { ok: true };
+    }
+
+    if (name === 'send_discord_or_slack') {
+      const res = await api?.composioSendMessage?.({
+        platform: String(args.platform || 'discord'),
+        target: String(args.channelOrUser || ''),
+        serverName: args.serverName ? String(args.serverName) : undefined,
+        message: String(args.message || ''),
+        customKey: localStorage.getItem('kibo_composio_key') || undefined,
+      });
+      if (res?.success) {
+        this.setActionToast(`Sent to ${res.target || args.channelOrUser}`, 3200);
+      }
+      return res || { ok: false, error: 'Messaging bridge unavailable' };
+    }
+
+    if (name === 'send_email') {
+      const res = await api?.composioSendEmail?.({
+        recipient: String(args.recipient || ''),
+        subject: String(args.subject || ''),
+        body: String(args.body || ''),
+        mode: args.mode === 'draft' ? 'draft' : 'send',
+        customKey: localStorage.getItem('kibo_composio_key') || undefined,
+      });
+      if (res?.success) {
+        this.setActionToast(`${args.mode === 'draft' ? 'Drafted' : 'Sent'} email`, 3200);
+      }
+      return res || { ok: false, error: 'Gmail bridge unavailable' };
+    }
+
+    // Co-Pilot PC Control Actions
+    if (this.state.mode !== 'copilot' || this.controlAborted) {
+      if (name === 'click_on_screen' && args.target) {
+        const box = await this.resolveTargetBox(String(args.target), args.xNorm, args.yNorm);
+        if (box) {
+          this.pushBox(
+            {
+              x: box.x,
+              y: box.y,
+              width: box.w,
+              height: box.h,
+              title: box.label,
+              text: 'Click here',
+              kind: 'pin',
+              hasRect: true,
+            },
+            false
+          );
+        }
+      }
+      return { ok: false, aborted: true, reason: 'guide_only_mode' };
+    }
+
+    if (name === 'close_app') {
+      const appName = String(args.appName || 'active').trim();
+      const res = await api?.closeApp?.(appName);
+      if (res?.success) {
+        this.setActionToast(`Closed ${res.closed || appName}`, 2800);
+        return { ok: true, success: true, verifiedClosed: true, closed: res.closed || appName };
+      }
+      const errMsg = res?.error || `Could not close "${appName}".`;
+      this.setActionToast(`Could not close ${appName}`, 3000);
+      return {
+        ok: false,
+        success: false,
+        verifiedClosed: false,
+        error: errMsg,
+        instruction: 'Do NOT claim it closed. Tell the user briefly why closing failed.',
+      };
+    }
+
+    if (name === 'click_on_screen') {
+      const target = String(args.target || '').trim();
+      const action =
+        args.action === 'double_click' || args.action === 'right_click' ? args.action : 'click';
+      const box = await this.resolveTargetBox(target, args.xNorm, args.yNorm);
+      if (!box) return { ok: false, error: `Could not find "${target}" on screen.` };
+      this.pushBox(
+        {
+          x: box.x,
+          y: box.y,
+          width: box.w,
+          height: box.h,
+          text: '',
+          kind: 'action',
+          hasRect: true,
+        },
+        true,
+        750
+      );
+      const res = await api?.executeUIAction?.({
+        action,
+        x: box.x,
+        y: box.y,
+        respectMouseOverride: true,
+      });
+      if (res?.aborted) {
+        this.abortControl('mouse_override');
+        return res;
+      }
+      this.setActionToast(`Clicked ${box.label}`, 2200);
+      return { ok: true, clicked: box.label };
+    }
+
+    if (name === 'type_on_screen') {
+      const text = String(args.text || '');
+      let x: number | undefined;
+      let y: number | undefined;
+      if (args.target || typeof args.xNorm === 'number') {
+        const box = await this.resolveTargetBox(String(args.target || ''), args.xNorm, args.yNorm);
+        if (box) {
+          x = box.x;
+          y = box.y;
+          this.pushBox(
+            { x: box.x, y: box.y, width: box.w, height: box.h, text: '', kind: 'action', hasRect: true },
+            true,
+            750
+          );
+        }
+      }
+      const res = await api?.executeUIAction?.({
+        action: x !== undefined ? 'type' : 'type_direct',
+        x,
+        y,
+        text,
+        pressEnter: Boolean(args.pressEnter),
+        respectMouseOverride: true,
+      });
+      if (res?.aborted) {
+        this.abortControl('mouse_override');
+        return res;
+      }
+      this.setActionToast(`Typed "${text.slice(0, 22)}"`, 2200);
+      return { ok: true };
+    }
+
+    if (name === 'scroll_screen') {
+      const dir = args.direction === 'up' ? 1 : -1;
+      const amt = Math.max(1, Math.min(10, Math.round(Number(args.amount) || 4)));
+      const res = await api?.executeUIAction?.({
+        action: 'scroll',
+        delta: dir * amt,
+        respectMouseOverride: true,
+      });
+      if (res?.aborted) {
+        this.abortControl('mouse_override');
+        return res;
+      }
+      this.setActionToast(`Scrolled ${dir > 0 ? 'up' : 'down'}`, 1800);
+      return { ok: true };
+    }
+
+    if (name === 'drag_mouse') {
+      const sw = this.lastScreenSize.w || window.screen.width || 1920;
+      const sh = this.lastScreenSize.h || window.screen.height || 1080;
+      const fx = Math.round((Math.max(0, Math.min(1000, Number(args.fromXNorm) || 0)) / 1000) * sw);
+      const fy = Math.round((Math.max(0, Math.min(1000, Number(args.fromYNorm) || 0)) / 1000) * sh);
+      const tx = Math.round((Math.max(0, Math.min(1000, Number(args.toXNorm) || 0)) / 1000) * sw);
+      const ty = Math.round((Math.max(0, Math.min(1000, Number(args.toYNorm) || 0)) / 1000) * sh);
+      const res = await api?.drawScreenStrokes?.([[[fx, fy], [tx, ty]]]);
+      if (res?.aborted) {
+        this.abortControl('mouse_override');
+        return res;
+      }
+      this.setActionToast('Dragged mouse', 1800);
+      return res || { ok: true };
+    }
+
+    if (name === 'draw_strokes') {
+      const sw = this.lastScreenSize.w || window.screen.width || 1920;
+      const sh = this.lastScreenSize.h || window.screen.height || 1080;
+      const rawStrokes = Array.isArray(args.strokes) ? args.strokes : [];
+      const toPxX = (nx: number) => Math.round((Math.max(5, Math.min(995, nx)) / 1000) * sw);
+      const toPxY = (ny: number) => Math.round((Math.max(5, Math.min(995, ny)) / 1000) * sh);
+
+      const compiled: Array<Array<[number, number]>> = [];
+      for (const st of rawStrokes.slice(0, 18)) {
+        if (!st || typeof st !== 'object') continue;
+        const shape = String(st.shape || (Array.isArray(st.points) ? 'freehand' : 'line')).toLowerCase();
+
+        if (shape === 'circle' || shape === 'arc') {
+          const cx = toPxX(Number(st.cx ?? 500));
+          const cy = toPxY(Number(st.cy ?? 500));
+          const radPx = Math.max(8, Math.round((Math.max(8, Math.min(400, Number(st.r ?? 80))) / 1000) * sh));
+          const startDeg = shape === 'arc' ? Number(st.startDeg ?? 20) : 0;
+          const endDeg = shape === 'arc' ? Number(st.endDeg ?? 160) : 360;
+          const steps = shape === 'arc' ? 20 : 32;
+          const pts: Array<[number, number]> = [];
+          for (let i = 0; i <= steps; i++) {
+            const deg = startDeg + ((endDeg - startDeg) * i) / steps;
+            const rad = (deg * Math.PI) / 180;
+            pts.push([Math.round(cx + Math.cos(rad) * radPx), Math.round(cy + Math.sin(rad) * radPx)]);
+          }
+          compiled.push(pts);
+        } else if (shape === 'rect') {
+          const x1 = toPxX(Number(st.x1 ?? 350));
+          const y1 = toPxY(Number(st.y1 ?? 350));
+          const x2 = toPxX(Number(st.x2 ?? 650));
+          const y2 = toPxY(Number(st.y2 ?? 650));
+          compiled.push([[x1, y1], [x2, y1], [x2, y2], [x1, y2], [x1, y1]]);
+        } else if (shape === 'triangle') {
+          const cx = toPxX(Number(st.cx ?? 500));
+          const cy = toPxY(Number(st.cy ?? 450));
+          const radPx = Math.max(12, Math.round((Math.max(12, Math.min(400, Number(st.r ?? 120))) / 1000) * sh));
+          const top: [number, number] = [cx, cy - radPx];
+          const br: [number, number] = [Math.round(cx + radPx * 1.1), Math.round(cy + radPx * 0.7)];
+          const bl: [number, number] = [Math.round(cx - radPx * 1.1), Math.round(cy + radPx * 0.7)];
+          compiled.push([top, br, bl, top]);
+        } else if (shape === 'star') {
+          const cx = toPxX(Number(st.cx ?? 500));
+          const cy = toPxY(Number(st.cy ?? 500));
+          const outerR = Math.max(14, Math.round((Math.max(14, Math.min(380, Number(st.r ?? 110))) / 1000) * sh));
+          const innerR = Math.round(outerR * 0.42);
+          const pts: Array<[number, number]> = [];
+          for (let i = 0; i <= 10; i++) {
+            const rad = ((-90 + i * 36) * Math.PI) / 180;
+            const rr = i % 2 === 0 ? outerR : innerR;
+            pts.push([Math.round(cx + Math.cos(rad) * rr), Math.round(cy + Math.sin(rad) * rr)]);
+          }
+          compiled.push(pts);
+        } else if (shape === 'heart') {
+          const cx = toPxX(Number(st.cx ?? 500));
+          const cy = toPxY(Number(st.cy ?? 500));
+          const sc = Math.max(14, (Math.max(14, Math.min(350, Number(st.r ?? 110))) / 1000) * sh) / 16;
+          const pts: Array<[number, number]> = [];
+          for (let i = 0; i <= 36; i++) {
+            const t = (i / 36) * Math.PI * 2;
+            const hx = 16 * Math.pow(Math.sin(t), 3);
+            const hy = -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
+            pts.push([Math.round(cx + hx * sc), Math.round(cy + hy * sc)]);
+          }
+          compiled.push(pts);
+        } else if (shape === 'line') {
+          compiled.push([
+            [toPxX(Number(st.x1 ?? 350)), toPxY(Number(st.y1 ?? 500))],
+            [toPxX(Number(st.x2 ?? 650)), toPxY(Number(st.y2 ?? 500))],
+          ]);
+        } else if (Array.isArray(st.points) && st.points.length >= 2) {
+          const pts: Array<[number, number]> = st.points
+            .filter((p: any) => p && typeof p.x === 'number' && typeof p.y === 'number')
+            .map((p: any) => [toPxX(p.x), toPxY(p.y)]);
+          if (pts.length >= 2) compiled.push(pts);
+        }
+      }
+
+      if (compiled.length === 0) return { ok: false, error: 'No valid strokes supplied' };
+
+      const desc = String(args.description || 'drawing').trim();
+      this.setActionToast(`Drawing ${desc}...`, 4000);
+      const res = await api?.drawScreenStrokes?.(compiled);
+      if (res?.aborted) {
+        this.abortControl('mouse_override');
+        return res;
+      }
+      this.setActionToast(`Drew ${desc}`, 2800);
+      return res || { ok: true, drawnStrokes: compiled.length };
+    }
+
+    if (name === 'press_shortcut') {
+      const keys = String(args.keys || '').trim();
+      if (/alt\s*\+\s*f4/i.test(keys)) {
+        const res = await api?.closeApp?.('active');
+        if (res?.success) this.setActionToast(`Closed ${res.closed || 'window'}`, 2800);
+        return res || { ok: false };
+      }
+      const res = await api?.executeUIAction?.({
+        action: 'shortcut',
+        keys,
+        respectMouseOverride: true,
+      });
+      if (res?.aborted) {
+        this.abortControl('mouse_override');
+        return res;
+      }
+      this.setActionToast(`Pressed ${keys}`, 1800);
+      return { ok: Boolean(res?.ok) };
+    }
+
+    return { ok: false, error: `Unknown live tool: ${name}` };
+  }
+
+  public async stop() {
+    this.reconnecting = false;
+    if (this.screenTimer) {
+      clearInterval(this.screenTimer);
+      this.screenTimer = null;
+    }
+    if (this.replyClearTimer) {
+      clearTimeout(this.replyClearTimer);
+      this.replyClearTimer = null;
+    }
+    if (this.actionBadgeTimer) {
+      clearTimeout(this.actionBadgeTimer);
+      this.actionBadgeTimer = null;
+    }
+    if (this.micProcessor) {
+      try {
+        this.micProcessor.disconnect();
+      } catch (_) {}
+      this.micProcessor = null;
+    }
+    if (this.micStream) {
+      for (const track of this.micStream.getTracks()) {
+        try {
+          track.stop();
+        } catch (_) {}
+      }
+      this.micStream = null;
+    }
+    if (this.micCtx) {
+      try {
+        await this.micCtx.close();
+      } catch (_) {}
+      this.micCtx = null;
+    }
+    if (this.ws) {
+      const sock = this.ws;
+      this.ws = null;
+      try {
+        sock.close(1000, 'user_stopped');
+      } catch (_) {}
+    }
+
+    (window as any).kiboAPI?.setLiveModeActive?.(false, false);
+
+    this.emit({
+      active: false,
+      status: 'idle',
+      replyText: '',
+      boxes: [],
+      lastAction: '',
+    });
+  }
+}
+
+export const kiboLiveSession = new KiboLiveSession();

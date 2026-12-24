@@ -32,6 +32,11 @@ import {
   estimateGameHudNotchWidth,
   normalizeGameHudConfig,
 } from '../components/KiboGameStatsHud';
+import {
+  kiboLiveSession,
+  KiboLiveState,
+  KiboLiveMode,
+} from '../lib/kiboLiveSession';
 // @ts-ignore - Allow side-effect CSS import across strict TS 5.6+ configs
 import './desktop-companion.css';
 
@@ -70,10 +75,17 @@ declare global {
       minimize: () => void;
       close: () => void;
       openApp: (appName: string) => Promise<{ success: boolean; app?: string; error?: string }>;
+      closeApp?: (appName: string) => Promise<{ success: boolean; closed?: string; error?: string }>;
+      switchWindow?: (appName: string) => Promise<{ success: boolean; focused?: string; error?: string }>;
       getInstalledApps?: () => Promise<Array<InstalledAppItem>>;
       openUrl: (url: string) => Promise<{ success: boolean }>;
       typeText: (text: string) => Promise<{ success: boolean }>;
       captureScreen: () => Promise<{ success: boolean; image?: string; error?: string }>;
+      captureLiveFrame?: (lastHash?: string | null, force?: boolean) => Promise<any>;
+      setLiveModeActive?: (active: boolean, trackCursor?: boolean) => Promise<boolean>;
+      drawScreenStrokes?: (strokes: Array<Array<[number, number]>>) => Promise<any>;
+      onLiveKill?: (cb: (reason: string) => void) => () => void;
+      onLiveCursor?: (cb: (pos: { x: number; y: number }) => void) => () => void;
       getControlsState?: () => Promise<{
         wifiConnected: boolean;
         wifiSsid: string;
@@ -2707,6 +2719,95 @@ export const KiboApp: React.FC<KiboAppProps> = ({
   // =========================================================================
   const [userName, setUserName] = useState<string>(() => localStorage.getItem('kibo_user_name') || '');
 
+  // Real-time Live Mode state (zero-lag notch-anchored reply card + voice-customizable UI + Co-Pilot)
+  const [liveState, setLiveState] = useState<KiboLiveState>(() => kiboLiveSession.getState());
+  const liveActiveRef = useRef<boolean>(false);
+  const liveCursorCoordRef = useRef<{ x: number; y: number }>({ x: 960, y: 420 });
+  const liveCursorBoxRef = useRef<HTMLDivElement | null>(null);
+  const liveUiConfigRef = useRef(liveState.uiConfig);
+  useEffect(() => {
+    liveActiveRef.current = liveState.active;
+    liveUiConfigRef.current = liveState.uiConfig;
+  }, [liveState.active, liveState.uiConfig]);
+
+  useEffect(() => {
+    if (!liveState.active && liveState.error) {
+      const t = setTimeout(() => setLiveState((prev) => ({ ...prev, error: null })), 7000);
+      return () => clearTimeout(t);
+    }
+  }, [liveState.active, liveState.error]);
+
+  useEffect(() => {
+    if (isSettingsOnlyWindow) return;
+    const unregKill = window.kiboAPI?.onLiveKill?.((reason: string) => {
+      if (kiboLiveSession.getState().active) {
+        kiboLiveSession.abortControl(reason);
+      }
+    });
+    const unregCursor = window.kiboAPI?.onLiveCursor?.((pos: { x: number; y: number }) => {
+      if (pos && typeof pos.x === 'number' && typeof pos.y === 'number') {
+        liveCursorCoordRef.current = pos;
+        kiboLiveSession.updateCursorPos(pos.x, pos.y);
+        const el = liveCursorBoxRef.current;
+        if (el && liveUiConfigRef.current.position === 'cursor') {
+          const vw = window.innerWidth || 1920;
+          const vh = window.innerHeight || 1080;
+          const bw = liveUiConfigRef.current.widthPx || 400;
+          const rawX = pos.x + 18;
+          const rawY = pos.y + 18;
+          const left = rawX + bw > vw - 14 ? Math.max(14, pos.x - bw - 14) : Math.max(14, rawX);
+          const top = rawY + 120 > vh - 14 ? Math.max(54, pos.y - 94) : Math.max(54, rawY);
+          el.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+        }
+      }
+    });
+    return () => {
+      unregKill?.();
+      unregCursor?.();
+      if (kiboLiveSession.getState().active) {
+        kiboLiveSession.stop();
+      }
+    };
+  }, [isSettingsOnlyWindow]);
+
+  const handleToggleLiveMode = useCallback(
+    async (preferredMode?: KiboLiveMode) => {
+      if (kiboLiveSession.getState().active) {
+        await kiboLiveSession.stop();
+        return;
+      }
+      const micDeviceId = localStorage.getItem('kibo_mic_device_id') || 'default';
+      voiceEngine.stop();
+      setIsExpanded(false);
+      setShowMediaNotch(false);
+      setIsTucked(false);
+      await kiboLiveSession.start({
+        apiKey: apiKey || localStorage.getItem('kibo_gemini_key') || '',
+        mode: preferredMode || liveState.mode || 'copilot',
+        userName,
+        micDeviceId,
+        onStateChange: setLiveState,
+        onCustomizeApp: (patch) => {
+          const settingsPatch: Record<string, any> = {};
+          if (patch.notchStyle === 'classic' || patch.notchStyle === 'floating') {
+            setNotchStyle(patch.notchStyle);
+            localStorage.setItem('kibo_notch_style', patch.notchStyle);
+            settingsPatch.kibo_notch_style = patch.notchStyle;
+          }
+          if (typeof patch.glassEnabled === 'boolean') {
+            setGlassEnabled(patch.glassEnabled);
+            localStorage.setItem('kibo_glass_enabled', patch.glassEnabled ? 'true' : 'false');
+            settingsPatch.kibo_glass_enabled = patch.glassEnabled;
+          }
+          if (Object.keys(settingsPatch).length > 0) {
+            window.kiboAPI?.saveStoredSettings?.(settingsPatch);
+          }
+        },
+      });
+    },
+    [apiKey, liveState.mode, userName]
+  );
+
   useEffect(() => {
     const onMemoryUpdated = (e: any) => {
       const updatedName = e?.detail?.userName || localStorage.getItem('kibo_user_name') || '';
@@ -4185,9 +4286,9 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         setPendingPowerAction(null);
         if (autoTuckEnabled) setIsTucked(true);
       }, collapseDelay);
-    } else if (autoTuckEnabled) {
+    } else if (autoTuckEnabled && !liveActiveRef.current) {
       leaveCollapseTimerRef.current = setTimeout(() => {
-        if (isDraggingVolumeRef.current || isDraggingMediaScrubRef.current || isNativeDialogOpenRef.current || isFileDraggingOverNotch) return;
+        if (isDraggingVolumeRef.current || isDraggingMediaScrubRef.current || isNativeDialogOpenRef.current || isFileDraggingOverNotch || liveActiveRef.current) return;
         if (soulAnnoyanceRef.current > 0.05 || isBreathingReliefRef.current) return;
         setIsTucked(true);
       }, 4500);
@@ -5486,6 +5587,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
 
     const isBusy =
       !autoTuckEnabled ||
+      liveState.active ||
       onboardingStep !== null ||
       Boolean(notchApiAlert) ||
       isExpanded ||
@@ -5767,9 +5869,18 @@ export const KiboApp: React.FC<KiboAppProps> = ({
 
   const showProactiveBanner = !isDndActive && !isExpanded && !showCompanionWindow && Boolean(detectedAppId);
   const showNotchNotification = !isDndActive && !isExpanded && !showCompanionWindow && !showProactiveBanner && !showMediaNotch && !isFileDraggingOverNotch && Boolean(activeNotchNotification);
-  const isCompactAskBar = !showProactiveBanner && !showNotchNotification && (askNotchPhase === 'speaking' || askNotchPhase === 'thinking');
+  const isLiveNotchActive =
+    !isSettingsOnlyWindow &&
+    liveState.active &&
+    !isExpanded &&
+    !showProactiveBanner &&
+    !showNotchNotification &&
+    !showMediaNotch &&
+    !isFileDraggingOverNotch;
+  const isCompactAskBar = !isLiveNotchActive && !showProactiveBanner && !showNotchNotification && (askNotchPhase === 'speaking' || askNotchPhase === 'thinking');
   const showVolumeHudInNotch =
     !isSettingsOnlyWindow &&
+    !isLiveNotchActive &&
     volumeHudEnabled &&
     Boolean(volumeHudPopup) &&
     !isExpanded &&
@@ -5780,6 +5891,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     !showNotchNotification;
   const showGameHudInNotch =
     shouldPollGameStats &&
+    !isLiveNotchActive &&
     gameHudConfig.layout === 'notch' &&
     Boolean(gameStats) &&
     !isExpanded &&
@@ -5790,12 +5902,12 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     !isFileDraggingOverNotch &&
     !notchApiAlert &&
     !showVolumeHudInNotch;
-  const isStopwatchNotchActive = !isExpanded && !showProactiveBanner && !showNotchNotification && !showMediaNotch && !isCompactAskBar && !showVolumeHudInNotch && !showGameHudInNotch && (stopwatchRunning || stopwatchMs > 0);
-  const isTimerNotchActive = !isExpanded && !showProactiveBanner && !showNotchNotification && !showMediaNotch && !isCompactAskBar && !showVolumeHudInNotch && !showGameHudInNotch && (isTimerRunning || isTimerSessionActive || timerSeconds < timerTotalSeconds || timerAlarmRinging || isStopwatchNotchActive);
-  const isMiniMediaPill = (!isCinemaMode || isCinemaPeek) && (bootPhase === 'ready' || bootPhase === 'tucking') && !isExpanded && !showProactiveBanner && !showNotchNotification && !showMediaNotch && !isCompactAskBar && !isTimerNotchActive && !notchApiAlert && !isFileDraggingOverNotch && !showVolumeHudInNotch && !showGameHudInNotch && showMiniMediaNotch;
-  const isTuckedSliver = ((isCinemaMode && !isCinemaPeek) || isTucked || bootPhase === 'sleeping' || (bootPhase === 'tucking' && !showMiniMediaNotch)) && !isExpanded && !showProactiveBanner && !showNotchNotification && !showMediaNotch && !isTimerNotchActive && !isCompactAskBar && !isMiniMediaPill && !notchApiAlert && !isFileDraggingOverNotch && !showVolumeHudInNotch && !showGameHudInNotch;
+  const isStopwatchNotchActive = !isLiveNotchActive && !isExpanded && !showProactiveBanner && !showNotchNotification && !showMediaNotch && !isCompactAskBar && !showVolumeHudInNotch && !showGameHudInNotch && (stopwatchRunning || stopwatchMs > 0);
+  const isTimerNotchActive = !isLiveNotchActive && !isExpanded && !showProactiveBanner && !showNotchNotification && !showMediaNotch && !isCompactAskBar && !showVolumeHudInNotch && !showGameHudInNotch && (isTimerRunning || isTimerSessionActive || timerSeconds < timerTotalSeconds || timerAlarmRinging || isStopwatchNotchActive);
+  const isMiniMediaPill = !isLiveNotchActive && (!isCinemaMode || isCinemaPeek) && (bootPhase === 'ready' || bootPhase === 'tucking') && !isExpanded && !showProactiveBanner && !showNotchNotification && !showMediaNotch && !isCompactAskBar && !isTimerNotchActive && !notchApiAlert && !isFileDraggingOverNotch && !showVolumeHudInNotch && !showGameHudInNotch && showMiniMediaNotch;
+  const isTuckedSliver = !isLiveNotchActive && ((isCinemaMode && !isCinemaPeek) || isTucked || bootPhase === 'sleeping' || (bootPhase === 'tucking' && !showMiniMediaNotch)) && !isExpanded && !showProactiveBanner && !showNotchNotification && !showMediaNotch && !isTimerNotchActive && !isCompactAskBar && !isMiniMediaPill && !notchApiAlert && !isFileDraggingOverNotch && !showVolumeHudInNotch && !showGameHudInNotch;
 
-  const archSize = (isTuckedSliver || bootPhase === 'sleeping') ? 9 : showProactiveBanner || isFileDraggingOverNotch || showNotchNotification ? 20 : isMiniMediaPill || isCompactAskBar || isTimerNotchActive || notchApiAlert || showVolumeHudInNotch || showGameHudInNotch ? 16 : 22;
+  const archSize = (isTuckedSliver || bootPhase === 'sleeping') ? 9 : showProactiveBanner || isFileDraggingOverNotch || showNotchNotification ? 20 : isLiveNotchActive || isMiniMediaPill || isCompactAskBar || isTimerNotchActive || notchApiAlert || showVolumeHudInNotch || showGameHudInNotch ? 16 : 22;
 
   const notchShellWidth = (isCinemaMode && !isCinemaPeek)
     ? 68
@@ -5809,6 +5921,8 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     ? 368 - archSize * 2
     : showMediaNotch
     ? 376
+    : isLiveNotchActive
+    ? liveState.boxes.length > 0 ? 372 : 324
     : showVolumeHudInNotch
     ? 252
     : showGameHudInNotch
@@ -5841,6 +5955,8 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     ? 52
     : showMediaNotch
     ? 136
+    : isLiveNotchActive
+    ? 38
     : showVolumeHudInNotch
     ? 38
     : showGameHudInNotch
@@ -5865,7 +5981,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     ? notchStyle === 'floating' ? 11 : 10
     : showProactiveBanner || isFileDraggingOverNotch || showNotchNotification
     ? 22
-    : isMiniMediaPill || isCompactAskBar || isTimerNotchActive || notchApiAlert || showVolumeHudInNotch || showGameHudInNotch
+    : isMiniMediaPill || isCompactAskBar || isTimerNotchActive || isLiveNotchActive || notchApiAlert || showVolumeHudInNotch || showGameHudInNotch
     ? 16
     : showMediaNotch
     ? 22
@@ -9623,6 +9739,13 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     (askNotchPhase !== 'idle' ||
       (captionsEnabled && Boolean(userBubbleText || kiboReply)));
 
+  const hasLiveOverlay =
+    liveState.boxes.length > 0 ||
+    (liveState.active &&
+      (liveState.uiConfig.position === 'bottom' ||
+        liveState.uiConfig.position === 'bottom-right' ||
+        liveState.uiConfig.position === 'cursor'));
+
   const needsFullscreenOverlay =
     onboardingStep !== null ||
     lassoActive ||
@@ -9631,10 +9754,12 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     (isWallpaperRippling && Boolean(ripplingWallpaperUrl)) ||
     agentTasks.length > 0 ||
     dictationState !== 'idle' ||
-    hasBottomVoiceOverlay;
+    hasBottomVoiceOverlay ||
+    hasLiveOverlay;
 
   const isIdleLowMemSurface =
     !needsFullscreenOverlay &&
+    !liveState.active &&
     !isExpanded &&
     !showMediaNotch &&
     !isFileDraggingOverNotch &&
@@ -9654,6 +9779,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
   // truly hide Kibo's OS window (Win32 SW_HIDE) so it consumes 0 MPO planes and 0% GPU on Optimus laptops.
   const shouldGameStealthHide =
     !isSettingsOnlyWindow &&
+    !liveState.active &&
     gamingShieldState.active &&
     (gameHudConfig.autoHideInGames ?? true) &&
     !gameHudConfig.enabled &&
@@ -10431,6 +10557,163 @@ export const KiboApp: React.FC<KiboAppProps> = ({
             </div>
           )}
 
+          {/* STATE 1B-LIVE: NATIVE MATTE NOTCH BAR (ZERO NEON, EXACT KIBO FONT & DESIGN) */}
+          {isLiveNotchActive && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                width: '100%',
+                height: '100%',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '0 10px',
+                gap: 6,
+                boxSizing: 'border-box',
+                fontFamily: 'inherit',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                <KiboLogoIcon size={17} />
+                <span
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    color: liveState.status === 'connecting' ? '#A1A1AA' : '#F4F4F5',
+                    letterSpacing: '-0.01em',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {liveState.status === 'connecting'
+                    ? 'Connecting'
+                    : liveState.status === 'acting'
+                    ? 'Acting'
+                    : 'Live'}
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  title={
+                    liveState.mode === 'copilot'
+                      ? 'Co-Pilot: can click, type & draw (click for Guide only)'
+                      : 'Guide only: replies & pins only, never touches mouse (click for Co-Pilot)'
+                  }
+                  onClick={() =>
+                    kiboLiveSession.setMode(liveState.mode === 'copilot' ? 'guide' : 'copilot')
+                  }
+                  style={{
+                    height: 22,
+                    padding: '0 8px',
+                    borderRadius: 999,
+                    border: '1px solid rgba(255, 255, 255, 0.12)',
+                    background:
+                      liveState.mode === 'copilot'
+                        ? 'rgba(255, 255, 255, 0.10)'
+                        : 'rgba(255, 255, 255, 0.04)',
+                    color: liveState.mode === 'copilot' ? '#F4F4F5' : '#A1A1AA',
+                    fontFamily: 'inherit',
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    letterSpacing: '-0.01em',
+                    cursor: 'pointer',
+                  }}
+                >
+                  {liveState.mode === 'copilot' ? 'Co-Pilot' : 'Guide'}
+                </button>
+
+                <button
+                  type="button"
+                  title={liveState.micMuted ? 'Unmute mic' : 'Mute mic'}
+                  onClick={() => kiboLiveSession.setMicMuted(!liveState.micMuted)}
+                  style={{
+                    width: 22,
+                    height: 22,
+                    borderRadius: 999,
+                    border: '1px solid rgba(255, 255, 255, 0.10)',
+                    background: liveState.micMuted
+                      ? 'rgba(255, 255, 255, 0.03)'
+                      : 'rgba(255, 255, 255, 0.07)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: 'pointer',
+                    padding: 0,
+                  }}
+                >
+                  <SvgIcon
+                    name={liveState.micMuted ? 'mute' : 'mic'}
+                    size={11}
+                    color={liveState.micMuted ? '#71717A' : '#E4E4E7'}
+                  />
+                </button>
+
+                <button
+                  type="button"
+                  title={liveState.screenEnabled ? 'Pause screen vision' : 'Resume screen vision'}
+                  onClick={() => kiboLiveSession.setScreenEnabled(!liveState.screenEnabled)}
+                  style={{
+                    height: 22,
+                    padding: '0 7px',
+                    borderRadius: 999,
+                    border: '1px solid rgba(255, 255, 255, 0.10)',
+                    background: 'rgba(255, 255, 255, 0.05)',
+                    color: liveState.screenEnabled ? '#D4D4D8' : '#71717A',
+                    fontFamily: 'inherit',
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {liveState.screenEnabled ? 'Eye' : 'Off'}
+                </button>
+
+                {liveState.boxes.length > 0 && (
+                  <button
+                    type="button"
+                    title="Clear all pinned notes"
+                    onClick={() => kiboLiveSession.clearBoxes()}
+                    style={{
+                      height: 22,
+                      padding: '0 7px',
+                      borderRadius: 999,
+                      border: '1px solid rgba(255, 255, 255, 0.12)',
+                      background: 'rgba(255, 255, 255, 0.07)',
+                      color: '#E4E4E7',
+                      fontFamily: 'inherit',
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  title="End Live Mode"
+                  onClick={() => handleToggleLiveMode()}
+                  style={{
+                    height: 22,
+                    padding: '0 9px',
+                    borderRadius: 999,
+                    border: '1px solid rgba(255, 255, 255, 0.14)',
+                    background: 'rgba(255, 255, 255, 0.12)',
+                    color: '#FFFFFF',
+                    fontFamily: 'inherit',
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  End
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* STATE 1D-HUD: NATIVE HARDWARE VOLUME NOTCH POPUP */}
           {showVolumeHudInNotch && volumeHudPopup && (
             <div
@@ -10536,7 +10819,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
           )}
 
           {/* STATE 1E: AWAKE OR TUCKED SOUL NOTCH (Right-click ONLY works directly on visible Kibo!) */}
-          {!isExpanded && !isFileDraggingOverNotch && !showProactiveBanner && !showMediaNotch && !notchApiAlert && !isCompactAskBar && !isTimerNotchActive && !isMiniMediaPill && !showVolumeHudInNotch && !showGameHudInNotch && (
+          {!isLiveNotchActive && !isExpanded && !isFileDraggingOverNotch && !showProactiveBanner && !showMediaNotch && !notchApiAlert && !isCompactAskBar && !isTimerNotchActive && !isMiniMediaPill && !showVolumeHudInNotch && !showGameHudInNotch && (
             <div
               className={`kibo-notch-soul ${soulIsHit ? 'is-hit' : ''}`}
               style={{
@@ -10836,6 +11119,46 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                 </div>
 
                 <div className="companion-header-actions">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleLiveMode('copilot')}
+                    title={
+                      liveState.active
+                        ? 'Stop Kibo Live Mode'
+                        : 'Start Kibo Live (continuous voice + live screen + Guide & Co-Pilot)'
+                    }
+                    style={{
+                      height: '26px',
+                      padding: '0 10px',
+                      borderRadius: 999,
+                      border: liveState.active
+                        ? '1px solid rgba(255, 255, 255, 0.30)'
+                        : '1px solid rgba(255, 255, 255, 0.12)',
+                      background: liveState.active
+                        ? '#F4F4F5'
+                        : 'rgba(255, 255, 255, 0.06)',
+                      color: liveState.active ? '#0A0A0D' : '#E4E4E7',
+                      fontFamily: 'inherit',
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      cursor: 'pointer',
+                      flexShrink: 0,
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 5,
+                        height: 5,
+                        borderRadius: '50%',
+                        background: liveState.active ? '#0A0A0D' : '#D4D4D8',
+                      }}
+                    />
+                    <span>{liveState.active ? 'Stop Live' : 'Live'}</span>
+                  </button>
+
                   {activeTab === 'Chat' && chatMessages.length > 1 && (
                     <button
                       onClick={() => {
@@ -11152,12 +11475,12 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                       )}
                     </div>
 
-                    {/* Bottom Action Bar matching screenshot: Hold to talk button + Ask Kibo input */}
+                    {/* Bottom Action Bar: Hold to talk + Live Skydive Mode + Ask Kibo input */}
                     <div
                       style={{
                         display: 'grid',
-                        gridTemplateColumns: '1.35fr 1fr',
-                        gap: '10px',
+                        gridTemplateColumns: '1.2fr auto 1fr',
+                        gap: '8px',
                         alignItems: 'center',
                         paddingTop: '4px',
                         flexShrink: 0,
@@ -11204,6 +11527,40 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                             ? 'Listening... Release to send'
                             : `Hold ${customShortcuts.ask} to talk`}
                         </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleToggleLiveMode('copilot')}
+                        title="Start continuous Live Mode (sees screen + listens continuously + Guide & Co-Pilot)"
+                        style={{
+                          height: '42px',
+                          padding: '0 15px',
+                          borderRadius: '999px',
+                          border: liveState.active
+                            ? '1px solid rgba(255, 255, 255, 0.28)'
+                            : '1px solid rgba(255, 255, 255, 0.12)',
+                          background: liveState.active ? '#F4F4F5' : '#1C1D22',
+                          color: liveState.active ? '#0A0A0D' : '#F4F4F5',
+                          fontFamily: 'inherit',
+                          fontSize: '12px',
+                          fontWeight: 600,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '7px',
+                          cursor: 'pointer',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: '50%',
+                            background: liveState.active ? '#0A0A0D' : '#D4D4D8',
+                          }}
+                        />
+                        <span>{liveState.active ? 'End Live' : 'Live'}</span>
                       </button>
 
                       <div
@@ -15705,6 +16062,199 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       />
 
       
+
+      {/* 8. KIBO LIVE PINNED NOTES + NATIVE MATTE NOTCH REPLY CARD (ZERO LAG, ZERO NEON) */}
+      {!isSettingsOnlyWindow && liveState.boxes.length > 0 && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            pointerEvents: 'none',
+            zIndex: 9950,
+          }}
+        >
+          {liveState.boxes.map((b) => {
+            const vw = window.innerWidth || 1920;
+            const vh = window.innerHeight || 1080;
+            const rectW = b.width ? Math.max(26, b.width + 10) : 0;
+            const rectH = b.height ? Math.max(22, b.height + 10) : 0;
+            const rectLeft = Math.max(4, Math.round(b.x - rectW / 2));
+            const rectTop = Math.max(4, Math.round(b.y - rectH / 2));
+            const bracketColor = 'rgba(255, 255, 255, 0.86)';
+            const tick = 9;
+            const noteMaxW = Math.min(420, Math.max(260, liveState.uiConfig.widthPx));
+            const noteLeft = b.hasRect
+              ? Math.min(vw - noteMaxW - 14, Math.max(12, rectLeft))
+              : Math.min(vw - noteMaxW - 14, Math.max(12, Math.round(b.x)));
+            const noteTop = b.hasRect
+              ? rectTop > 80
+                ? rectTop - 54
+                : Math.min(vh - 96, rectTop + rectH + 8)
+              : Math.min(vh - 104, Math.max(54, Math.round(b.y)));
+
+            return (
+              <React.Fragment key={b.id}>
+                {b.hasRect && rectW > 0 && rectH > 0 && (
+                  <div
+                    style={{
+                      position: 'fixed',
+                      left: rectLeft,
+                      top: rectTop,
+                      width: rectW,
+                      height: rectH,
+                    }}
+                  >
+                    <span style={{ position: 'absolute', left: 0, top: 0, width: tick, height: tick, borderTop: `2px solid ${bracketColor}`, borderLeft: `2px solid ${bracketColor}`, borderTopLeftRadius: 4 }} />
+                    <span style={{ position: 'absolute', right: 0, top: 0, width: tick, height: tick, borderTop: `2px solid ${bracketColor}`, borderRight: `2px solid ${bracketColor}`, borderTopRightRadius: 4 }} />
+                    <span style={{ position: 'absolute', left: 0, bottom: 0, width: tick, height: tick, borderBottom: `2px solid ${bracketColor}`, borderLeft: `2px solid ${bracketColor}`, borderBottomLeftRadius: 4 }} />
+                    <span style={{ position: 'absolute', right: 0, bottom: 0, width: tick, height: tick, borderBottom: `2px solid ${bracketColor}`, borderRight: `2px solid ${bracketColor}`, borderBottomRightRadius: 4 }} />
+                  </div>
+                )}
+                {b.text && (
+                  <div
+                    style={{
+                      position: 'fixed',
+                      left: noteLeft,
+                      top: noteTop,
+                      maxWidth: noteMaxW,
+                      padding: '10px 14px',
+                      borderRadius: 16,
+                      background: notchStyle === 'floating' ? 'rgba(11, 12, 15, 0.96)' : '#0A0A0D',
+                      border: '1px solid rgba(255, 255, 255, 0.12)',
+                      boxShadow: '0 14px 36px rgba(0, 0, 0, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.08)',
+                      color: '#F4F4F5',
+                      fontFamily: 'inherit',
+                      fontSize: liveState.uiConfig.fontSizePx,
+                      lineHeight: 1.46,
+                      letterSpacing: '-0.01em',
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                    }}
+                  >
+                    {b.title && (
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          fontSize: Math.max(11, liveState.uiConfig.fontSizePx - 1.5),
+                          fontWeight: 600,
+                          color: '#FFFFFF',
+                          marginBottom: 3,
+                        }}
+                      >
+                        <KiboLogoIcon size={15} />
+                        <span>{b.title}</span>
+                      </div>
+                    )}
+                    <div style={{ color: '#E4E4E7' }}>{b.text}</div>
+                  </div>
+                )}
+              </React.Fragment>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Kibo Live Native Reply Card: matches Kibo's matte notch design, voice-customizable size & position */}
+      {!isSettingsOnlyWindow &&
+        !isExpanded &&
+        (Boolean(liveState.error) ||
+          (liveState.active && Boolean(liveState.replyText || liveState.lastAction))) && (() => {
+          const cfg = liveState.uiConfig;
+          const pos = cfg.position;
+          const cardBg = liveState.error
+            ? '#1A1113'
+            : notchStyle === 'floating'
+            ? 'rgba(11, 12, 15, 0.96)'
+            : '#0A0A0D';
+          const cardBorder = liveState.error
+            ? '1px solid rgba(248, 113, 113, 0.28)'
+            : '1px solid rgba(255, 255, 255, 0.12)';
+
+          let posStyle: React.CSSProperties;
+          if (pos === 'bottom') {
+            posStyle = { left: '50%', bottom: 58, transform: 'translateX(-50%)' };
+          } else if (pos === 'top-right') {
+            posStyle = { top: 20, right: 20 };
+          } else if (pos === 'top-left') {
+            posStyle = { top: 20, left: 20 };
+          } else if (pos === 'bottom-right') {
+            posStyle = { bottom: 58, right: 20 };
+          } else if (pos === 'cursor') {
+            const vw = window.innerWidth || 1920;
+            const vh = window.innerHeight || 1080;
+            const cur = liveCursorCoordRef.current;
+            const rawX = cur.x + 18;
+            const rawY = cur.y + 18;
+            const initX = rawX + cfg.widthPx > vw - 14 ? Math.max(14, cur.x - cfg.widthPx - 14) : Math.max(14, rawX);
+            const initY = rawY + 120 > vh - 14 ? Math.max(54, cur.y - 94) : Math.max(54, rawY);
+            posStyle = {
+              top: 0,
+              left: 0,
+              transform: `translate3d(${Math.round(initX)}px, ${Math.round(initY)}px, 0)`,
+              willChange: 'transform',
+            };
+          } else {
+            // Default: cleanly anchored right under Kibo's top notch (zero lag, zero fullscreen resize)
+            const topOffset = (notchStyle === 'floating' ? floatingTopOffset : 0) + notchShellHeight + 8;
+            posStyle = { left: '50%', top: topOffset, transform: 'translateX(-50%)' };
+          }
+
+          return (
+            <div
+              ref={pos === 'cursor' ? liveCursorBoxRef : null}
+              style={{
+                position: 'fixed',
+                ...posStyle,
+                width: 'max-content',
+                minWidth: Math.min(200, cfg.widthPx),
+                maxWidth: cfg.widthPx,
+                padding: '11px 16px',
+                borderRadius: 18,
+                background: cardBg,
+                border: cardBorder,
+                boxShadow: '0 18px 42px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.08)',
+                color: liveState.error ? '#FCA5A5' : '#F4F4F5',
+                fontFamily: 'inherit',
+                fontSize: cfg.fontSizePx,
+                fontWeight: 500,
+                lineHeight: 1.48,
+                letterSpacing: '-0.01em',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                pointerEvents: 'none',
+                zIndex: 9960,
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 10,
+              }}
+            >
+              <KiboLogoIcon size={20} className="kibo-pill-avatar" />
+              <div style={{ minWidth: 0, flex: 1 }}>
+                {liveState.error ? (
+                  <div>{liveState.error}</div>
+                ) : (
+                  <>
+                    {liveState.lastAction && (
+                      <div
+                        style={{
+                          fontSize: Math.max(10.5, cfg.fontSizePx - 2.5),
+                          fontWeight: 600,
+                          color: '#A1A1AA',
+                          marginBottom: liveState.replyText ? 3 : 0,
+                        }}
+                      >
+                        {liveState.lastAction}
+                      </div>
+                    )}
+                    {liveState.replyText && <div>{liveState.replyText}</div>}
+                  </>
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
       {/* 7. STANDALONE CLICK-THROUGH CORNER GAME STATS HUD (TOP-LEFT / TOP-RIGHT MODE) */}
       {shouldPollGameStats && gameHudConfig.layout !== 'notch' && gameStats && (

@@ -142,17 +142,25 @@ export function initTauriBridge(): void {
     readClipboardImage: async () => null,
     writeClipboardImage: () => false,
     captureScreen: () => invoke('capture_screen'),
+    captureLiveFrame: (lastHash?: string | null, force = false) =>
+      invoke('capture_live_frame', { lastHash: lastHash || null, force: Boolean(force) }),
+    setLiveModeActive: (active: boolean, trackCursor = false) =>
+      invoke('set_live_mode_active', { active: Boolean(active), trackCursor: Boolean(trackCursor) }),
     captureGlassBackdrop: (width = 860, height = 480) =>
       invoke('capture_glass_backdrop', { width, height }),
 
     // Native Desktop Actions & File Conversion
     openApp: (appName: string) => invoke('open_app', { appName }),
+    closeApp: (appName: string) => invoke('close_app', { appName }),
+    switchWindow: (appName: string) => invoke('switch_window', { appName }),
     getInstalledApps: () => invoke('get_installed_apps'),
     openUrl: (url: string) => invoke('open_url', { url }),
     typeText: (text: string) => invoke('type_text', { text }),
     setLassoActive: (active: boolean) => invoke('set_lasso_active', { active: Boolean(active) }),
     scanUIElements: () => invoke('scan_ui_elements'),
     executeUIAction: (payload: any) => invoke('execute_ui_action', payload || {}),
+    drawScreenStrokes: (strokes: Array<Array<[number, number]>>) =>
+      invoke('draw_screen_strokes', { strokes }),
     showItemInFolder: (filePath: string) => invoke('show_item_in_folder', { filePath }),
     filterExistingFiles: (filePaths: string[]) => invoke<string[]>('filter_existing_files', { filePaths }),
     convertFile: (payload: any) => invoke('convert_file', { payload: payload || {} }),
@@ -283,6 +291,8 @@ export function initTauriBridge(): void {
     onSettingsSynced: makeEventSub<Record<string, any>>('settings-synced'),
     onSettingsNavigate: makeEventSub<string>('settings-navigate'),
     onGamingShieldState: makeEventSub<{ active: boolean; gameName?: string | null }>('gaming-shield-state'),
+    onLiveKill: makeEventSub<string>('kibo-live-kill'),
+    onLiveCursor: makeEventSub<{ x: number; y: number }>('kibo-live-cursor'),
     onSystemVolumeChanged: makeEventSub<{ volume: number; muted: boolean }>('system-volume-changed'),
     onFileDrag: makeEventSub<{
       kind: 'enter' | 'over' | 'leave' | 'drop';
