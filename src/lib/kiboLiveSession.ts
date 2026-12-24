@@ -298,29 +298,60 @@ function buildLiveToolDeclarations() {
         {
           name: 'draw_strokes',
           description:
-            'Draw smooth shapes or sketches directly on MS Paint, Figma, or whiteboards using 0-1000 normalized screen coords inside the visible canvas.',
+            'Draw clean multi-stroke illustrations or custom shapes on MS Paint, Figma, or whiteboards using 0-1000 normalized screen coords inside the visible white canvas (note: Paint canvas is roughly x:150-880, y:340-790, center ~500,565). For common subjects use preset (house, smiley, cat, car, tree, sun, flower, stickman, rocket, heart, star, crown, mountain, fish, robot) with cx, cy, size; for anything custom pass strokes with explicit points or x1/y1/x2/y2.',
           parameters: {
             type: 'OBJECT',
             properties: {
-              description: { type: 'STRING' },
+              description: { type: 'STRING', description: 'Short label of what is being drawn (e.g. "house", "cat", "spiral")' },
+              preset: {
+                type: 'STRING',
+                enum: [
+                  'house',
+                  'smiley',
+                  'cat',
+                  'car',
+                  'tree',
+                  'sun',
+                  'flower',
+                  'stickman',
+                  'rocket',
+                  'heart',
+                  'star',
+                  'crown',
+                  'mountain',
+                  'fish',
+                  'robot',
+                ],
+                description: 'Built-in clean multi-stroke drawing preset (preferred for these subjects!)',
+              },
+              cx: { type: 'NUMBER', description: 'Canvas center X (0-1000, default 500)' },
+              cy: { type: 'NUMBER', description: 'Canvas center Y (0-1000, default 565 inside Paint canvas)' },
+              size: { type: 'NUMBER', description: 'Half-height size in 0-1000 units (default 155)' },
               strokes: {
                 type: 'ARRAY',
+                description: 'Custom strokes when not using a preset. Always supply explicit points or coordinates.',
                 items: {
                   type: 'OBJECT',
                   properties: {
                     shape: {
                       type: 'STRING',
-                      enum: ['freehand', 'circle', 'arc', 'rect', 'triangle', 'star', 'heart', 'line'],
+                      enum: ['freehand', 'polyline', 'polygon', 'circle', 'ellipse', 'arc', 'rect', 'triangle', 'star', 'heart', 'line'],
                     },
                     cx: { type: 'NUMBER' },
                     cy: { type: 'NUMBER' },
                     r: { type: 'NUMBER' },
+                    rx: { type: 'NUMBER' },
+                    ry: { type: 'NUMBER' },
                     startDeg: { type: 'NUMBER' },
                     endDeg: { type: 'NUMBER' },
                     x1: { type: 'NUMBER' },
                     y1: { type: 'NUMBER' },
                     x2: { type: 'NUMBER' },
                     y2: { type: 'NUMBER' },
+                    x: { type: 'NUMBER' },
+                    y: { type: 'NUMBER' },
+                    width: { type: 'NUMBER' },
+                    height: { type: 'NUMBER' },
                     points: {
                       type: 'ARRAY',
                       items: {
@@ -333,7 +364,6 @@ function buildLiveToolDeclarations() {
                 },
               },
             },
-            required: ['strokes'],
           },
         },
         {
@@ -725,7 +755,7 @@ export class KiboLiveSession {
       `   - Switch open window -> switch_window(appName).`,
       `   - Open app or URL -> open_app_or_url(target).`,
       `   - Click/type/scroll/drag/shortcut -> click_on_screen (ALWAYS pass visual xNorm & yNorm 0-1000!) / type_on_screen / scroll_screen / drag_mouse / press_shortcut.`,
-      `   - Draw in Paint/Figma/whiteboard -> draw_strokes.`,
+      `   - Draw in Paint/Figma/whiteboard -> draw_strokes (use preset: "house"|"smiley"|"cat"|"car"|"tree"|"sun"|"flower"|"stickman"|"rocket"|"heart"|"star"|"crown"|"mountain"|"fish"|"robot" with cx/cy inside the white canvas, or pass explicit points/coordinates for custom sketches).`,
       `5. HONESTY RULE: If any tool returns ok: false or success: false, NEVER say you did it! Briefly tell the user it failed and why.`,
       `6. MEMORY: Use remember_fact when the user asks you to remember a preference, profile, or detail (or states their name), and forget_fact when they ask you to forget something.`,
       `7. Ask confirmation before sending emails or Discord/Slack messages unless explicitly confirmed.`,
@@ -1020,8 +1050,14 @@ export class KiboLiveSession {
           clearTimeout(this.replyClearTimer);
           this.replyClearTimer = null;
         }
+        const prev = this.state.replyText;
+        const needsSpace =
+          this.turnReplyStarted &&
+          prev.length > 0 &&
+          /[.!?]$/.test(prev) &&
+          /^[A-Za-z0-9]/.test(cleaned);
         const nextReply = this.turnReplyStarted
-          ? (this.state.replyText + cleaned).slice(-600)
+          ? (prev + (needsSpace ? ' ' : '') + cleaned).slice(-600)
           : cleaned.trimStart();
         if (nextReply.trim().length > 0) {
           this.turnReplyStarted = true;
@@ -1054,6 +1090,7 @@ export class KiboLiveSession {
         });
       }
       this.forceNextFrame = true;
+      this.turnReplyStarted = false;
       // Push a fresh screen snapshot right away after actions settle so Gemini sees the true result
       setTimeout(() => {
         this.captureAndSendFrameNow();
@@ -1535,91 +1572,370 @@ export class KiboLiveSession {
     if (name === 'draw_strokes') {
       const sw = this.lastScreenSize.w || window.screen.width || 1920;
       const sh = this.lastScreenSize.h || window.screen.height || 1080;
-      const rawStrokes = Array.isArray(args.strokes) ? args.strokes : [];
       const toPxX = (nx: number) => Math.round((Math.max(5, Math.min(995, nx)) / 1000) * sw);
       const toPxY = (ny: number) => Math.round((Math.max(5, Math.min(995, ny)) / 1000) * sh);
 
-      const compiled: Array<Array<[number, number]>> = [];
-      for (const st of rawStrokes.slice(0, 18)) {
-        if (!st || typeof st !== 'object') continue;
-        const shape = String(st.shape || (Array.isArray(st.points) ? 'freehand' : 'line')).toLowerCase();
+      const circlePts = (
+        cxPx: number,
+        cyPx: number,
+        rxPx: number,
+        ryPx: number,
+        startDeg = 0,
+        endDeg = 360,
+        steps = 30
+      ): Array<[number, number]> => {
+        const pts: Array<[number, number]> = [];
+        for (let i = 0; i <= steps; i++) {
+          const rad = ((startDeg + ((endDeg - startDeg) * i) / steps) * Math.PI) / 180;
+          pts.push([Math.round(cxPx + Math.cos(rad) * rxPx), Math.round(cyPx + Math.sin(rad) * ryPx)]);
+        }
+        return pts;
+      };
 
-        if (shape === 'circle' || shape === 'arc') {
-          const cx = toPxX(Number(st.cx ?? 500));
-          const cy = toPxY(Number(st.cy ?? 500));
-          const radPx = Math.max(8, Math.round((Math.max(8, Math.min(400, Number(st.r ?? 80))) / 1000) * sh));
-          const startDeg = shape === 'arc' ? Number(st.startDeg ?? 20) : 0;
-          const endDeg = shape === 'arc' ? Number(st.endDeg ?? 160) : 360;
-          const steps = shape === 'arc' ? 20 : 32;
-          const pts: Array<[number, number]> = [];
-          for (let i = 0; i <= steps; i++) {
-            const deg = startDeg + ((endDeg - startDeg) * i) / steps;
-            const rad = (deg * Math.PI) / 180;
-            pts.push([Math.round(cx + Math.cos(rad) * radPx), Math.round(cy + Math.sin(rad) * radPx)]);
+      const buildPresetStrokes = (
+        presetKey: string,
+        cxNorm: number,
+        cyNorm: number,
+        sizeNorm: number
+      ): Array<Array<[number, number]>> => {
+        const cx = toPxX(cxNorm);
+        const cy = toPxY(cyNorm);
+        // Uniform unit radius in pixels (scaled off screen height so shapes stay proportional!)
+        const u = Math.max(40, Math.round((Math.max(55, Math.min(280, sizeNorm)) / 1000) * sh));
+        const p = (dx: number, dy: number): [number, number] => [
+          Math.round(cx + dx * u),
+          Math.round(cy + dy * u),
+        ];
+
+        switch (presetKey) {
+          case 'house':
+            return [
+              // Main house body rectangle
+              [p(-0.95, -0.05), p(0.95, -0.05), p(0.95, 0.95), p(-0.95, 0.95), p(-0.95, -0.05)],
+              // Overhanging pitched roof
+              [p(-1.15, -0.02), p(0, -1.0), p(1.15, -0.02)],
+              // Chimney on right slope
+              [p(0.45, -0.62), p(0.45, -0.96), p(0.72, -0.96), p(0.72, -0.39)],
+              // Front door
+              [p(-0.22, 0.95), p(-0.22, 0.32), p(0.22, 0.32), p(0.22, 0.95)],
+              // Doorknob
+              circlePts(p(0.12, 0.65)[0], p(0.12, 0.65)[1], Math.max(3, u * 0.035), Math.max(3, u * 0.035), 0, 360, 12),
+              // Left window + crossbars
+              [p(-0.76, 0.16), p(-0.36, 0.16), p(-0.36, 0.56), p(-0.76, 0.56), p(-0.76, 0.16)],
+              [p(-0.56, 0.16), p(-0.56, 0.56)],
+              [p(-0.76, 0.36), p(-0.36, 0.36)],
+              // Right window + crossbars
+              [p(0.36, 0.16), p(0.76, 0.16), p(0.76, 0.56), p(0.36, 0.56), p(0.36, 0.16)],
+              [p(0.56, 0.16), p(0.56, 0.56)],
+              [p(0.36, 0.36), p(0.76, 0.36)],
+              // Ground line
+              [p(-1.45, 0.95), p(1.45, 0.95)],
+            ];
+          case 'smiley':
+            return [
+              circlePts(cx, cy, u, u, 0, 360, 36),
+              circlePts(p(-0.34, -0.25)[0], p(-0.34, -0.25)[1], u * 0.1, u * 0.1, 0, 360, 14),
+              circlePts(p(0.34, -0.25)[0], p(0.34, -0.25)[1], u * 0.1, u * 0.1, 0, 360, 14),
+              circlePts(cx, cy + u * 0.05, u * 0.55, u * 0.48, 22, 158, 22),
+            ];
+          case 'cat':
+            return [
+              circlePts(cx, cy + u * 0.08, u * 0.85, u * 0.78, 0, 360, 36),
+              // Left & right ears
+              [p(-0.72, -0.35), p(-0.82, -1.0), p(-0.22, -0.64)],
+              [p(0.72, -0.35), p(0.82, -1.0), p(0.22, -0.64)],
+              // Eyes
+              circlePts(p(-0.32, -0.06)[0], p(-0.32, -0.06)[1], u * 0.09, u * 0.11, 0, 360, 14),
+              circlePts(p(0.32, -0.06)[0], p(0.32, -0.06)[1], u * 0.09, u * 0.11, 0, 360, 14),
+              // Nose triangle
+              [p(-0.1, 0.16), p(0.1, 0.16), p(0, 0.28), p(-0.1, 0.16)],
+              // Mouth "w"
+              [p(-0.22, 0.36), p(-0.1, 0.44), p(0, 0.28), p(0.1, 0.44), p(0.22, 0.36)],
+              // Whiskers
+              [p(-0.52, 0.18), p(-1.18, 0.08)],
+              [p(-0.54, 0.28), p(-1.2, 0.28)],
+              [p(-0.52, 0.38), p(-1.15, 0.48)],
+              [p(0.52, 0.18), p(1.18, 0.08)],
+              [p(0.54, 0.28), p(1.2, 0.28)],
+              [p(0.52, 0.38), p(1.15, 0.48)],
+            ];
+          case 'car':
+            return [
+              // Lower body
+              [p(-1.35, 0.32), p(-1.35, -0.1), p(-0.78, -0.16), p(-0.46, -0.68), p(0.48, -0.68), p(0.82, -0.16), p(1.38, -0.06), p(1.38, 0.32), p(-1.35, 0.32)],
+              // Windows
+              [p(-0.65, -0.18), p(-0.39, -0.57), p(0.0, -0.57), p(0.0, -0.18), p(-0.65, -0.18)],
+              [p(0.08, -0.18), p(0.08, -0.57), p(0.42, -0.57), p(0.68, -0.18), p(0.08, -0.18)],
+              // Wheels + hubcaps
+              circlePts(p(-0.78, 0.38)[0], p(-0.78, 0.38)[1], u * 0.3, u * 0.3, 0, 360, 24),
+              circlePts(p(-0.78, 0.38)[0], p(-0.78, 0.38)[1], u * 0.12, u * 0.12, 0, 360, 14),
+              circlePts(p(0.78, 0.38)[0], p(0.78, 0.38)[1], u * 0.3, u * 0.3, 0, 360, 24),
+              circlePts(p(0.78, 0.38)[0], p(0.78, 0.38)[1], u * 0.12, u * 0.12, 0, 360, 14),
+              // Road line
+              [p(-1.6, 0.68), p(1.6, 0.68)],
+            ];
+          case 'tree':
+            return [
+              // Trunk
+              [p(-0.22, 0.98), p(-0.18, 0.12), p(0.18, 0.12), p(0.22, 0.98), p(-0.22, 0.98)],
+              // Canopy clouds
+              circlePts(p(0, -0.45)[0], p(0, -0.45)[1], u * 0.56, u * 0.52, 0, 360, 26),
+              circlePts(p(-0.46, -0.12)[0], p(-0.46, -0.12)[1], u * 0.44, u * 0.42, 0, 360, 22),
+              circlePts(p(0.46, -0.12)[0], p(0.46, -0.12)[1], u * 0.44, u * 0.42, 0, 360, 22),
+              [p(-0.9, 0.98), p(0.9, 0.98)],
+            ];
+          case 'sun': {
+            const out: Array<Array<[number, number]>> = [circlePts(cx, cy, u * 0.52, u * 0.52, 0, 360, 32)];
+            for (let i = 0; i < 10; i++) {
+              const rad = (i * 36 * Math.PI) / 180;
+              out.push([
+                [Math.round(cx + Math.cos(rad) * u * 0.68), Math.round(cy + Math.sin(rad) * u * 0.68)],
+                [Math.round(cx + Math.cos(rad) * u * 1.05), Math.round(cy + Math.sin(rad) * u * 1.05)],
+              ]);
+            }
+            return out;
           }
-          compiled.push(pts);
-        } else if (shape === 'rect') {
-          const x1 = toPxX(Number(st.x1 ?? 350));
-          const y1 = toPxY(Number(st.y1 ?? 350));
-          const x2 = toPxX(Number(st.x2 ?? 650));
-          const y2 = toPxY(Number(st.y2 ?? 650));
-          compiled.push([[x1, y1], [x2, y1], [x2, y2], [x1, y2], [x1, y1]]);
-        } else if (shape === 'triangle') {
-          const cx = toPxX(Number(st.cx ?? 500));
-          const cy = toPxY(Number(st.cy ?? 450));
-          const radPx = Math.max(12, Math.round((Math.max(12, Math.min(400, Number(st.r ?? 120))) / 1000) * sh));
-          const top: [number, number] = [cx, cy - radPx];
-          const br: [number, number] = [Math.round(cx + radPx * 1.1), Math.round(cy + radPx * 0.7)];
-          const bl: [number, number] = [Math.round(cx - radPx * 1.1), Math.round(cy + radPx * 0.7)];
-          compiled.push([top, br, bl, top]);
-        } else if (shape === 'star') {
-          const cx = toPxX(Number(st.cx ?? 500));
-          const cy = toPxY(Number(st.cy ?? 500));
-          const outerR = Math.max(14, Math.round((Math.max(14, Math.min(380, Number(st.r ?? 110))) / 1000) * sh));
-          const innerR = Math.round(outerR * 0.42);
-          const pts: Array<[number, number]> = [];
-          for (let i = 0; i <= 10; i++) {
-            const rad = ((-90 + i * 36) * Math.PI) / 180;
-            const rr = i % 2 === 0 ? outerR : innerR;
-            pts.push([Math.round(cx + Math.cos(rad) * rr), Math.round(cy + Math.sin(rad) * rr)]);
+          case 'flower': {
+            const out: Array<Array<[number, number]>> = [
+              // Stem + leaves
+              [p(0, 0.05), p(0, 1.05)],
+              [p(0, 0.68), p(-0.4, 0.48), p(-0.12, 0.72)],
+              [p(0, 0.56), p(0.4, 0.36), p(0.12, 0.6)],
+              // Center
+              circlePts(p(0, -0.25)[0], p(0, -0.25)[1], u * 0.22, u * 0.22, 0, 360, 20),
+            ];
+            for (let i = 0; i < 6; i++) {
+              const rad = (i * 60 * Math.PI) / 180;
+              const px = p(0, -0.25)[0] + Math.cos(rad) * u * 0.44;
+              const py = p(0, -0.25)[1] + Math.sin(rad) * u * 0.44;
+              out.push(circlePts(px, py, u * 0.24, u * 0.24, 0, 360, 18));
+            }
+            return out;
           }
-          compiled.push(pts);
-        } else if (shape === 'heart') {
-          const cx = toPxX(Number(st.cx ?? 500));
-          const cy = toPxY(Number(st.cy ?? 500));
-          const sc = Math.max(14, (Math.max(14, Math.min(350, Number(st.r ?? 110))) / 1000) * sh) / 16;
-          const pts: Array<[number, number]> = [];
-          for (let i = 0; i <= 36; i++) {
-            const t = (i / 36) * Math.PI * 2;
-            const hx = 16 * Math.pow(Math.sin(t), 3);
-            const hy = -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
-            pts.push([Math.round(cx + hx * sc), Math.round(cy + hy * sc)]);
+          case 'stickman':
+            return [
+              circlePts(p(0, -0.68)[0], p(0, -0.68)[1], u * 0.26, u * 0.26, 0, 360, 24),
+              [p(0, -0.42), p(0, 0.32)],
+              [p(-0.55, -0.05), p(0, -0.22), p(0.55, -0.05)],
+              [p(-0.44, 0.96), p(0, 0.32), p(0.44, 0.96)],
+            ];
+          case 'rocket':
+            return [
+              // Fuselage + nose cone
+              [p(-0.34, 0.48), p(-0.34, -0.38), p(0, -1.02), p(0.34, -0.38), p(0.34, 0.48), p(-0.34, 0.48)],
+              // Nose divider
+              [p(-0.34, -0.38), p(0.34, -0.38)],
+              // Porthole window
+              circlePts(p(0, -0.06)[0], p(0, -0.06)[1], u * 0.16, u * 0.16, 0, 360, 20),
+              // Left & right fins
+              [p(-0.34, 0.12), p(-0.74, 0.62), p(-0.34, 0.48)],
+              [p(0.34, 0.12), p(0.74, 0.62), p(0.34, 0.48)],
+              // Exhaust flame
+              [p(-0.2, 0.48), p(0, 1.02), p(0.2, 0.48)],
+            ];
+          case 'crown':
+            return [
+              [p(-0.95, 0.55), p(-1.05, -0.45), p(-0.45, 0.05), p(0, -0.68), p(0.45, 0.05), p(1.05, -0.45), p(0.95, 0.55), p(-0.95, 0.55)],
+              [p(-0.95, 0.32), p(0.95, 0.32)],
+            ];
+          case 'mountain':
+            return [
+              [p(-1.45, 0.72), p(-0.42, -0.78), p(0.35, 0.72)],
+              [p(-0.08, 0.08), p(0.55, -0.62), p(1.45, 0.72)],
+              [p(-1.45, 0.72), p(1.45, 0.72)],
+              // Snow caps
+              [p(-0.66, -0.42), p(-0.5, -0.3), p(-0.38, -0.42), p(-0.22, -0.3)],
+              circlePts(p(0.98, -0.72)[0], p(0.98, -0.72)[1], u * 0.22, u * 0.22, 0, 360, 20),
+            ];
+          case 'fish':
+            return [
+              circlePts(cx - u * 0.1, cy, u * 0.85, u * 0.46, 0, 360, 32),
+              [p(0.74, 0), p(1.25, -0.44), p(1.25, 0.44), p(0.74, 0)],
+              circlePts(p(-0.55, -0.1)[0], p(-0.55, -0.1)[1], u * 0.08, u * 0.08, 0, 360, 14),
+              [p(-0.25, -0.44), p(0.05, -0.78), p(0.25, -0.42)],
+            ];
+          case 'robot':
+            return [
+              // Head + antenna
+              [p(-0.56, -0.78), p(0.56, -0.78), p(0.56, -0.12), p(-0.56, -0.12), p(-0.56, -0.78)],
+              [p(0, -0.78), p(0, -1.04)],
+              circlePts(p(0, -1.08)[0], p(0, -1.08)[1], u * 0.07, u * 0.07, 0, 360, 12),
+              // Eyes & mouth
+              circlePts(p(-0.24, -0.48)[0], p(-0.24, -0.48)[1], u * 0.09, u * 0.09, 0, 360, 14),
+              circlePts(p(0.24, -0.48)[0], p(0.24, -0.48)[1], u * 0.09, u * 0.09, 0, 360, 14),
+              [p(-0.28, -0.26), p(0.28, -0.26)],
+              // Torso + chest panel
+              [p(-0.68, -0.02), p(0.68, -0.02), p(0.68, 0.72), p(-0.68, 0.72), p(-0.68, -0.02)],
+              [p(-0.34, 0.16), p(0.34, 0.16), p(0.34, 0.48), p(-0.34, 0.48), p(-0.34, 0.16)],
+              // Arms & legs
+              [p(-0.68, 0.14), p(-1.05, 0.44)],
+              [p(0.68, 0.14), p(1.05, 0.44)],
+              [p(-0.3, 0.72), p(-0.3, 1.06)],
+              [p(0.3, 0.72), p(0.3, 1.06)],
+            ];
+          case 'star': {
+            const pts: Array<[number, number]> = [];
+            for (let i = 0; i <= 10; i++) {
+              const rad = ((-90 + i * 36) * Math.PI) / 180;
+              const rr = i % 2 === 0 ? u : u * 0.42;
+              pts.push([Math.round(cx + Math.cos(rad) * rr), Math.round(cy + Math.sin(rad) * rr)]);
+            }
+            return [pts];
           }
-          compiled.push(pts);
-        } else if (shape === 'line') {
-          compiled.push([
-            [toPxX(Number(st.x1 ?? 350)), toPxY(Number(st.y1 ?? 500))],
-            [toPxX(Number(st.x2 ?? 650)), toPxY(Number(st.y2 ?? 500))],
-          ]);
-        } else if (Array.isArray(st.points) && st.points.length >= 2) {
-          const pts: Array<[number, number]> = st.points
-            .filter((p: any) => p && typeof p.x === 'number' && typeof p.y === 'number')
-            .map((p: any) => [toPxX(p.x), toPxY(p.y)]);
-          if (pts.length >= 2) compiled.push(pts);
+          case 'heart': {
+            const sc = u / 15;
+            const pts: Array<[number, number]> = [];
+            for (let i = 0; i <= 36; i++) {
+              const t = (i / 36) * Math.PI * 2;
+              const hx = 16 * Math.pow(Math.sin(t), 3);
+              const hy = -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
+              pts.push([Math.round(cx + hx * sc), Math.round(cy + hy * sc)]);
+            }
+            return [pts];
+          }
+          default:
+            return [];
+        }
+      };
+
+      const detectPresetFromText = (text: string): string => {
+        const low = text.toLowerCase();
+        const keys = [
+          'house', 'home', 'smiley', 'smile', 'happy face', 'cat', 'kitty', 'car', 'truck',
+          'tree', 'sun', 'flower', 'stickman', 'stick figure', 'person', 'rocket', 'spaceship',
+          'heart', 'star', 'crown', 'mountain', 'mountains', 'fish', 'robot',
+        ];
+        for (const k of keys) {
+          if (new RegExp(`\\b${k}\\b`, 'i').test(low)) {
+            if (k === 'home') return 'house';
+            if (k === 'smile' || k === 'happy face') return 'smiley';
+            if (k === 'kitty') return 'cat';
+            if (k === 'truck') return 'car';
+            if (k === 'stick figure' || k === 'person') return 'stickman';
+            if (k === 'spaceship') return 'rocket';
+            if (k === 'mountains') return 'mountain';
+            return k;
+          }
+        }
+        return '';
+      };
+
+      const desc = String(args.description || args.preset || 'drawing').trim();
+      const explicitPreset = String(args.preset || '').trim().toLowerCase();
+      const cxDefault = typeof args.cx === 'number' && Number.isFinite(args.cx) ? args.cx : 500;
+      const cyDefault = typeof args.cy === 'number' && Number.isFinite(args.cy) ? args.cy : 565;
+      const sizeDefault = typeof args.size === 'number' && Number.isFinite(args.size) ? args.size : 155;
+
+      let compiled: Array<Array<[number, number]>> = [];
+
+      if (explicitPreset) {
+        compiled = buildPresetStrokes(explicitPreset, cxDefault, cyDefault, sizeDefault);
+      }
+
+      if (compiled.length === 0) {
+        const rawStrokes = Array.isArray(args.strokes) ? args.strokes : [];
+        for (const st of rawStrokes.slice(0, 24)) {
+          if (!st || typeof st !== 'object') continue;
+
+          // 1. ALWAYS honor explicit `points` FIRST (even if Gemini tagged shape: "line" or "polygon"!)
+          if (Array.isArray(st.points) && st.points.length >= 2) {
+            const pts: Array<[number, number]> = [];
+            for (const p of st.points) {
+              if (Array.isArray(p) && p.length >= 2 && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1]))) {
+                pts.push([toPxX(Number(p[0])), toPxY(Number(p[1]))]);
+              } else if (p && typeof p === 'object' && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y))) {
+                pts.push([toPxX(Number(p.x)), toPxY(Number(p.y))]);
+              }
+            }
+            if (pts.length >= 2) {
+              if (String(st.shape || '').toLowerCase() === 'polygon') {
+                pts.push(pts[0]);
+              }
+              compiled.push(pts);
+              continue;
+            }
+          }
+
+          const shape = String(st.shape || '').toLowerCase();
+          if (shape === 'circle' || shape === 'arc' || shape === 'ellipse' || shape === 'oval') {
+            if (typeof st.cx !== 'number' && typeof st.cy !== 'number' && typeof st.r !== 'number') continue;
+            const cx = toPxX(Number(st.cx ?? cxDefault));
+            const cy = toPxY(Number(st.cy ?? cyDefault));
+            const rxPx = Math.max(8, Math.round((Math.max(8, Math.min(400, Number(st.rx ?? st.r ?? 80))) / 1000) * (st.rx ? sw : sh)));
+            const ryPx = Math.max(8, Math.round((Math.max(8, Math.min(400, Number(st.ry ?? st.r ?? 80))) / 1000) * sh));
+            const startDeg = shape === 'arc' ? Number(st.startDeg ?? 20) : 0;
+            const endDeg = shape === 'arc' ? Number(st.endDeg ?? 160) : 360;
+            compiled.push(circlePts(cx, cy, rxPx, ryPx, startDeg, endDeg, shape === 'arc' ? 20 : 32));
+          } else if (shape === 'rect' || shape === 'rectangle' || shape === 'square' || shape === 'box') {
+            let x1v = typeof st.x1 === 'number' ? st.x1 : typeof st.x === 'number' ? st.x : NaN;
+            let y1v = typeof st.y1 === 'number' ? st.y1 : typeof st.y === 'number' ? st.y : NaN;
+            let x2v =
+              typeof st.x2 === 'number'
+                ? st.x2
+                : Number.isFinite(x1v) && typeof (st.width ?? st.w) === 'number'
+                ? x1v + Number(st.width ?? st.w)
+                : NaN;
+            let y2v =
+              typeof st.y2 === 'number'
+                ? st.y2
+                : Number.isFinite(y1v) && typeof (st.height ?? st.h) === 'number'
+                ? y1v + Number(st.height ?? st.h)
+                : NaN;
+            if (!Number.isFinite(x1v) || !Number.isFinite(y1v) || !Number.isFinite(x2v) || !Number.isFinite(y2v)) continue;
+            const x1 = toPxX(x1v);
+            const y1 = toPxY(y1v);
+            const x2 = toPxX(x2v);
+            const y2 = toPxY(y2v);
+            compiled.push([[x1, y1], [x2, y1], [x2, y2], [x1, y2], [x1, y1]]);
+          } else if (shape === 'triangle') {
+            if (typeof st.cx !== 'number' && typeof st.cy !== 'number' && typeof st.r !== 'number') continue;
+            const cx = toPxX(Number(st.cx ?? cxDefault));
+            const cy = toPxY(Number(st.cy ?? cyDefault));
+            const radPx = Math.max(12, Math.round((Math.max(12, Math.min(400, Number(st.r ?? 120))) / 1000) * sh));
+            const top: [number, number] = [cx, cy - radPx];
+            const br: [number, number] = [Math.round(cx + radPx * 1.1), Math.round(cy + radPx * 0.7)];
+            const bl: [number, number] = [Math.round(cx - radPx * 1.1), Math.round(cy + radPx * 0.7)];
+            compiled.push([top, br, bl, top]);
+          } else if (shape === 'star' || shape === 'heart') {
+            compiled.push(...buildPresetStrokes(shape, Number(st.cx ?? cxDefault), Number(st.cy ?? cyDefault), Number(st.r ?? 110)));
+          } else if (
+            typeof st.x1 === 'number' &&
+            typeof st.y1 === 'number' &&
+            typeof st.x2 === 'number' &&
+            typeof st.y2 === 'number'
+          ) {
+            compiled.push([
+              [toPxX(st.x1), toPxY(st.y1)],
+              [toPxX(st.x2), toPxY(st.y2)],
+            ]);
+          }
         }
       }
 
-      if (compiled.length === 0) return { ok: false, error: 'No valid strokes supplied' };
+      // Smart fallback: if Gemini sent malformed strokes for a recognizable subject (e.g. "house"), draw the crisp preset!
+      if (compiled.length === 0) {
+        const inferred = detectPresetFromText(desc);
+        if (inferred) {
+          compiled = buildPresetStrokes(inferred, cxDefault, cyDefault, sizeDefault);
+        }
+      }
 
-      const desc = String(args.description || 'drawing').trim();
-      this.setActionToast(`Drawing ${desc}...`, 4000);
+      if (compiled.length === 0) {
+        return {
+          ok: false,
+          error: 'No valid strokes or coordinates provided. Use preset (e.g. "house", "cat", "car", "smiley") or pass explicit points/x1/y1/x2/y2.',
+          instruction: 'Do NOT claim you drew it. Retry draw_strokes with a valid preset or explicit points.',
+        };
+      }
+
+      this.setActionToast(`Drawing ${desc}...`, 4500);
       const res = await api?.drawScreenStrokes?.(compiled);
       if (res?.aborted) {
         this.abortControl('mouse_override');
         return res;
       }
       this.setActionToast(`Drew ${desc}`, 2800);
-      return res || { ok: true, drawnStrokes: compiled.length };
+      return { ok: true, drawnStrokes: compiled.length, description: desc };
     }
 
     if (name === 'press_shortcut') {

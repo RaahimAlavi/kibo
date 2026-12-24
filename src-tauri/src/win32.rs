@@ -1800,7 +1800,7 @@ where
     unsafe {
         let (sx, sy) = points[0];
         let _ = SetCursorPos(sx, sy);
-        std::thread::sleep(Duration::from_millis(18));
+        std::thread::sleep(Duration::from_millis(24));
 
         let down = INPUT {
             r#type: INPUT_MOUSE,
@@ -1812,7 +1812,7 @@ where
             },
         };
         SendInput(&[down], std::mem::size_of::<INPUT>() as i32);
-        std::thread::sleep(Duration::from_millis(16));
+        std::thread::sleep(Duration::from_millis(22));
 
         let mut aborted = false;
         let mut cur_x = sx;
@@ -1841,6 +1841,10 @@ where
                     std::thread::sleep(Duration::from_millis(step_delay_ms));
                 }
             }
+            if points.len() <= 10 {
+                // Brief settle on polygon corners so Win11 Paint keeps crisp 90-degree vertices
+                std::thread::sleep(Duration::from_millis(14));
+            }
         }
 
         // ALWAYS release left mouse button cleanly even if aborted
@@ -1854,6 +1858,7 @@ where
             },
         };
         SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
+        std::thread::sleep(Duration::from_millis(16));
         !aborted
     }
 }
