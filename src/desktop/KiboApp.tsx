@@ -2434,6 +2434,12 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         if (typeof patch.kibo_shortcuts_config.gamingShield === 'boolean') {
           setGamingShieldEnabled(patch.kibo_shortcuts_config.gamingShield);
         }
+        setCustomShortcuts((prev) => ({
+          ask: patch.kibo_shortcuts_config.ask || prev.ask,
+          circle: patch.kibo_shortcuts_config.lasso || prev.circle,
+          dictate: patch.kibo_shortcuts_config.dictate || prev.dictate,
+          live: patch.kibo_shortcuts_config.live || prev.live,
+        }));
       }
       if (patch.kibo_game_hud_config && typeof patch.kibo_game_hud_config === 'object') {
         setGameHudConfig((prev) => {
@@ -2807,6 +2813,11 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     },
     [apiKey, liveState.mode, userName]
   );
+
+  const handleToggleLiveModeRef = useRef<(preferredMode?: KiboLiveMode) => Promise<void>>(async () => {});
+  useEffect(() => {
+    handleToggleLiveModeRef.current = handleToggleLiveMode;
+  }, [handleToggleLiveMode]);
 
   useEffect(() => {
     const onMemoryUpdated = (e: any) => {
@@ -4897,7 +4908,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
   }, [openMenuClipId]);
 
   // Global Shortcuts State & Dynamic Key Recording
-  const [customShortcuts, setCustomShortcuts] = useState<{ ask: string; circle: string; dictate: string }>(() => {
+  const [customShortcuts, setCustomShortcuts] = useState<{ ask: string; circle: string; dictate: string; live: string }>(() => {
     try {
       const saved = localStorage.getItem('kibo_custom_shortcuts');
       if (saved) {
@@ -4906,6 +4917,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
           ask: parsed.ask || 'Win + Alt',
           circle: parsed.circle || 'Ctrl + Shift',
           dictate: parsed.dictate || 'Ctrl + Win',
+          live: parsed.live || 'Ctrl + Alt + L',
         };
       }
     } catch (_) {}
@@ -4913,13 +4925,23 @@ export const KiboApp: React.FC<KiboAppProps> = ({
       ask: 'Win + Alt',
       circle: 'Ctrl + Shift',
       dictate: 'Ctrl + Win',
+      live: 'Ctrl + Alt + L',
     };
   });
-  const [bindingShortcutKey, setBindingShortcutKey] = useState<'ask' | 'circle' | 'dictate' | null>(null);
+  const [bindingShortcutKey, setBindingShortcutKey] = useState<'ask' | 'circle' | 'dictate' | 'live' | null>(null);
 
-  // Sync shortcuts to Electron on startup
+  // Hydrate saved shortcuts from native Rust store on startup (so Settings changes are never overwritten)
   useEffect(() => {
-    window.kiboAPI?.updateShortcuts?.(customShortcuts);
+    window.kiboAPI?.getShortcuts?.().then((sc: any) => {
+      if (sc && typeof sc === 'object') {
+        setCustomShortcuts((prev) => ({
+          ask: sc.ask || prev.ask,
+          circle: sc.lasso || prev.circle,
+          dictate: sc.dictate || prev.dictate,
+          live: sc.live || prev.live,
+        }));
+      }
+    }).catch(() => {});
   }, []);
 
   // Listen to key combinations when recording a shortcut
@@ -8818,6 +8840,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
           else if (action === 'DICTATE_UP') stopHoldRecording();
           else if (action === 'LASSO_DOWN') startHoldRecording('LASSO');
           else if (action === 'LASSO_UP') stopHoldRecording();
+          else if (action === 'LIVE_TOGGLE') handleToggleLiveModeRef.current('copilot');
         })
       : () => {};
 
@@ -11124,8 +11147,8 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                     onClick={() => handleToggleLiveMode('copilot')}
                     title={
                       liveState.active
-                        ? 'Stop Kibo Live Mode'
-                        : 'Start Kibo Live (continuous voice + live screen + Guide & Co-Pilot)'
+                        ? `Stop Kibo Live Mode (${customShortcuts.live})`
+                        : `Start Kibo Live (${customShortcuts.live}) - continuous voice + live screen + Co-Pilot`
                     }
                     style={{
                       height: '26px',
@@ -11532,7 +11555,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                       <button
                         type="button"
                         onClick={() => handleToggleLiveMode('copilot')}
-                        title="Start continuous Live Mode (sees screen + listens continuously + Guide & Co-Pilot)"
+                        title={`Start continuous Live Mode (${customShortcuts.live})`}
                         style={{
                           height: '42px',
                           padding: '0 15px',

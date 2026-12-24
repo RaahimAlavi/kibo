@@ -51,12 +51,16 @@ struct ShortcutsConfig {
     dictate: String,
     #[serde(default = "default_lasso")]
     lasso: String,
+    #[serde(default = "default_live")]
+    live: String,
     #[serde(default = "default_true")]
     ask_enabled: bool,
     #[serde(default = "default_true")]
     dictate_enabled: bool,
     #[serde(default = "default_true")]
     lasso_enabled: bool,
+    #[serde(default = "default_true")]
+    live_enabled: bool,
     #[serde(default = "default_true")]
     gaming_shield: bool,
     #[serde(default = "default_hold_delay_ms")]
@@ -74,6 +78,9 @@ fn default_dictate() -> String {
 fn default_lasso() -> String {
     "Ctrl + Shift".into()
 }
+fn default_live() -> String {
+    "Ctrl + Alt + L".into()
+}
 
 impl Default for ShortcutsConfig {
     fn default() -> Self {
@@ -81,9 +88,11 @@ impl Default for ShortcutsConfig {
             ask: default_ask(),
             dictate: default_dictate(),
             lasso: default_lasso(),
+            live: default_live(),
             ask_enabled: true,
             dictate_enabled: true,
             lasso_enabled: true,
+            live_enabled: true,
             gaming_shield: true,
             hold_delay_ms: 260,
             paused_all: false,
@@ -1691,6 +1700,9 @@ fn start_background_watchers(app: AppHandle) {
             let mut lasso_press_start: Option<Instant> = None;
             let mut lasso_poisoned = false;
 
+            let mut live_held = false;
+            let mut last_live_toggle = Instant::now() - Duration::from_secs(2);
+
             // Global Double-Esc kill-switch for Kibo Live (Skydive Mode)
             let mut esc_was_down = false;
             let mut last_esc_tap: Option<Instant> = None;
@@ -1822,6 +1834,25 @@ fn start_background_watchers(app: AppHandle) {
                     }
                     lasso_press_start = None;
                     lasso_poisoned = false;
+                }
+
+                // --- KIBO LIVE TOGGLE (Tap shortcut to start/stop Live Mode globally) ---
+                let live_active_now = LIVE_MODE_ACTIVE.load(Ordering::Relaxed);
+                let live_allowed = cfg.live_enabled && (!blocked_globally || live_active_now);
+                let live_raw = live_allowed
+                    && win32::check_hotkey_combo(&cfg.live)
+                    && !win32::is_any_extra_key_down(&cfg.live);
+                if live_raw {
+                    if !live_held && last_live_toggle.elapsed() >= Duration::from_millis(450) {
+                        live_held = true;
+                        last_live_toggle = Instant::now();
+                        if GAME_STEALTH_HIDDEN.load(Ordering::Relaxed) {
+                            apply_game_stealth_hidden(&handle, false);
+                        }
+                        let _ = handle.emit("hotkey-event", "LIVE_TOGGLE");
+                    }
+                } else {
+                    live_held = false;
                 }
             }
         });

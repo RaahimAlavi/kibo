@@ -26,9 +26,11 @@ interface ShortcutsConfigState {
   ask: string;
   dictate: string;
   lasso: string;
+  live: string;
   askEnabled: boolean;
   dictateEnabled: boolean;
   lassoEnabled: boolean;
+  liveEnabled: boolean;
   gamingShield: boolean;
   holdDelayMs: number;
   pausedAll: boolean;
@@ -38,9 +40,11 @@ const DEFAULT_SHORTCUTS: ShortcutsConfigState = {
   ask: 'Win + Alt',
   dictate: 'Ctrl + Win',
   lasso: 'Ctrl + Shift',
+  live: 'Ctrl + Alt + L',
   askEnabled: true,
   dictateEnabled: true,
   lassoEnabled: true,
+  liveEnabled: true,
   gamingShield: true,
   holdDelayMs: 260,
   pausedAll: false,
@@ -1584,7 +1588,7 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
                   </div>
                 </div>
 
-                <div style={{ ...rowStyle, borderBottom: 'none' }}>
+                <div style={rowStyle}>
                   <div>
                     <div style={{ fontSize: 13, fontWeight: 600 }}>Clean Dictation</div>
                     <div style={{ fontSize: 11.5, color: '#8E8E93' }}>Hold to speak, pastes polished text at cursor</div>
@@ -1602,6 +1606,31 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
                     />
                     {toggleBtn(shortcuts.dictateEnabled, () =>
                       persistShortcuts({ ...shortcuts, dictateEnabled: !shortcuts.dictateEnabled })
+                    )}
+                  </div>
+                </div>
+
+                <div style={{ ...rowStyle, borderBottom: 'none' }}>
+                  <div>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>Kibo Live Mode (Toggle)</div>
+                    <div style={{ fontSize: 11.5, color: '#8E8E93' }}>
+                      Tap anywhere to start or stop continuous Live Mode (Double-Esc pauses Co-Pilot)
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <KiboDropdown
+                      value={shortcuts.live}
+                      width={150}
+                      options={[
+                        { value: 'Ctrl + Alt + L', label: 'Ctrl + Alt + L' },
+                        { value: 'Alt + L', label: 'Alt + L' },
+                        { value: 'Alt + Shift + L', label: 'Alt + Shift + L' },
+                        { value: 'Ctrl + Shift + L', label: 'Ctrl + Shift + L' },
+                      ]}
+                      onChange={(val) => persistShortcuts({ ...shortcuts, live: val })}
+                    />
+                    {toggleBtn(shortcuts.liveEnabled, () =>
+                      persistShortcuts({ ...shortcuts, liveEnabled: !shortcuts.liveEnabled })
                     )}
                   </div>
                 </div>
