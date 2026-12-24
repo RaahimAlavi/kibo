@@ -1,3 +1,5 @@
+import { recordGeminiRestUsage, recordGeminiRateLimit } from './modelUsageTracker';
+
 export interface GeminiFunctionCall {
   name:
     | 'open_application'
@@ -804,7 +806,11 @@ export async function callGeminiWithFallback(
             ? `HTTP 429: Gemini rate limit reached on ${model}`
             : `HTTP ${res.status}: ${model} unavailable`
         );
-        setModelCooldown(model, res.status === 404 ? 600_000 : 35_000);
+        const coolMs = res.status === 404 ? 600_000 : 35_000;
+        setModelCooldown(model, coolMs);
+        if (res.status === 429) {
+          recordGeminiRateLimit(model, coolMs);
+        }
         if (preferredModelByPool.get(poolKey) === model) {
           preferredModelByPool.delete(poolKey);
         }
@@ -831,6 +837,7 @@ export async function callGeminiWithFallback(
       }
 
       preferredModelByPool.set(poolKey, model);
+      recordGeminiRestUsage(model, data?.usageMetadata, Math.max(250, Math.round(text.length / 3) + 320));
       return { modelUsed: model, data, text };
     } catch (err: any) {
       lastError = err;

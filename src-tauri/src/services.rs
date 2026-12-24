@@ -196,6 +196,75 @@ pub async fn elevenlabs_speak(opts: ElevenLabsRequest) -> Option<Vec<u8>> {
     None
 }
 
+pub async fn elevenlabs_get_usage(custom_key: Option<String>) -> Value {
+    let settings = read_settings();
+    let api_key = custom_key
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            settings
+                .get("kibo_elevenlabs_key")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let e = get_env_var("ELEVENLABS_API_KEY");
+            if e.is_empty() { None } else { Some(e) }
+        });
+
+    let Some(key) = api_key else {
+        return json!({ "configured": false });
+    };
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(7))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return json!({ "configured": true, "ok": false, "error": "HTTP client error" }),
+    };
+
+    let res = match client
+        .get("https://api.elevenlabs.io/v1/user/subscription")
+        .header("xi-api-key", &key)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return json!({ "configured": true, "ok": false, "error": e.to_string() }),
+    };
+
+    if !res.status().is_success() {
+        return json!({
+            "configured": true,
+            "ok": false,
+            "error": format!("HTTP {}", res.status().as_u16()),
+        });
+    }
+
+    match res.json::<Value>().await {
+        Ok(v) => {
+            let used = v.get("character_count").and_then(|x| x.as_u64()).unwrap_or(0);
+            let limit = v.get("character_limit").and_then(|x| x.as_u64()).unwrap_or(0);
+            let tier = v.get("tier").and_then(|x| x.as_str()).unwrap_or("free").to_string();
+            let next_reset = v
+                .get("next_character_count_reset_unix")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0);
+            json!({
+                "configured": true,
+                "ok": true,
+                "used": used,
+                "limit": limit,
+                "remaining": limit.saturating_sub(used),
+                "tier": tier,
+                "nextResetUnix": next_reset,
+            })
+        }
+        Err(_) => json!({ "configured": true, "ok": false, "error": "Invalid response" }),
+    }
+}
+
 const KIBO_EXT_ICON_PNG: &[u8] = include_bytes!("../../public/icon-256.png");
 
 fn resolve_chrome_last_used_profile(local_app_data: &Path) -> String {

@@ -517,6 +517,11 @@ fn elevenlabs_check_status() -> Value {
 }
 
 #[tauri::command]
+async fn elevenlabs_get_usage(api_key: Option<String>) -> Value {
+    services::elevenlabs_get_usage(api_key).await
+}
+
+#[tauri::command]
 async fn get_now_playing() -> media::NowPlayingMedia {
     tokio::task::spawn_blocking(media::get_now_playing_sync)
         .await
@@ -2192,6 +2197,7 @@ pub fn run() {
             save_stored_settings,
             elevenlabs_speak,
             elevenlabs_check_status,
+            elevenlabs_get_usage,
             get_now_playing,
             media_control,
             seek_media,

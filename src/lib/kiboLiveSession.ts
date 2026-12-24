@@ -7,6 +7,11 @@ import {
   forgetPersistentUserMemory,
   getUserMemoryPromptBlock,
 } from './gemini';
+import {
+  recordGeminiLiveSessionStart,
+  recordGeminiLiveTokens,
+  recordGeminiRateLimit,
+} from './modelUsageTracker';
 
 export type KiboLiveMode = 'guide' | 'copilot';
 export type KiboLiveStatus =
@@ -535,6 +540,7 @@ export class KiboLiveSession {
   private turnReplyStarted = false;
   private reconnecting = false;
   private reconnectAttempts = 0;
+  private lastLiveTotalTokens = 0;
   private boxSeq = 0;
   private onStateChange: ((state: KiboLiveState) => void) | null = null;
   private onCustomizeApp: KiboLiveStartOptions['onCustomizeApp'] | null = null;
@@ -850,7 +856,10 @@ export class KiboLiveSession {
               clearTimeout(timeout);
               this.ws = ws;
               this.reconnectAttempts = 0;
-              this.emit({ activeModel: model.replace('models/', '') });
+              this.lastLiveTotalTokens = 0;
+              const cleanModel = model.replace('models/', '');
+              recordGeminiLiveSessionStart(cleanModel);
+              this.emit({ activeModel: cleanModel });
               resolve(true);
               return;
             }
@@ -876,6 +885,9 @@ export class KiboLiveSession {
             resolve(false);
           } else if (this.ws === ws && this.state.active && ev.code !== 1000) {
             this.ws = null;
+            if (ev.code === 1008 || /quota|rate|429|resource_exhausted/i.test(ev.reason || '')) {
+              recordGeminiRateLimit(model.replace('models/', ''), 60_000);
+            }
             if (!this.reconnecting && this.reconnectAttempts < 3) {
               this.reconnecting = true;
               this.reconnectAttempts += 1;
@@ -1044,6 +1056,14 @@ export class KiboLiveSession {
   }
 
   private async handleServerMessage(msg: any) {
+    // Capture real token accounting from Gemini Live API usageMetadata when present
+    const totalLiveTok = msg?.usageMetadata?.totalTokenCount;
+    if (typeof totalLiveTok === 'number' && totalLiveTok > this.lastLiveTotalTokens && this.state.activeModel) {
+      const delta = totalLiveTok - this.lastLiveTotalTokens;
+      this.lastLiveTotalTokens = totalLiveTok;
+      recordGeminiLiveTokens(this.state.activeModel, delta);
+    }
+
     if (msg?.serverContent?.interrupted) {
       this.turnReplyStarted = false;
       this.emit({ status: 'listening' });

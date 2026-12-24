@@ -11,8 +11,16 @@ import {
   normalizeGameHudConfig,
 } from '../components/KiboGameStatsHud';
 import { KiboLogoIcon } from '../components/KiboLogoIcon';
+import {
+  getUsageDashboardSnapshot,
+  setGeminiPlanTier,
+  resetLocalModelUsage,
+  formatCompactNum,
+  GeminiPlanTier,
+  UsageDashboardSnapshot,
+} from '../lib/modelUsageTracker';
 
-type SettingsSection = 'Appearance' | 'GameHud' | 'General' | 'Voice' | 'Shortcuts' | 'Account' | 'About';
+type SettingsSection = 'Appearance' | 'GameHud' | 'General' | 'Voice' | 'Shortcuts' | 'Usage' | 'Account' | 'About';
 
 interface ShortcutsConfigState {
   ask: string;
@@ -107,7 +115,7 @@ function normalizeVoiceCardId(rawId?: string, rawName?: string): string {
 function normalizeSection(raw?: string): SettingsSection {
   if (!raw) return 'Appearance';
   if (raw === 'Core') return 'Appearance';
-  const valid: SettingsSection[] = ['Appearance', 'GameHud', 'General', 'Voice', 'Shortcuts', 'Account', 'About'];
+  const valid: SettingsSection[] = ['Appearance', 'GameHud', 'General', 'Voice', 'Shortcuts', 'Usage', 'Account', 'About'];
   return valid.includes(raw as SettingsSection) ? (raw as SettingsSection) : 'Appearance';
 }
 
@@ -201,6 +209,50 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
 
   // Shortcuts & Gaming Focus Shield states
   const [shortcuts, setShortcuts] = useState<ShortcutsConfigState>(DEFAULT_SHORTCUTS);
+
+  // Model Usage & Live Quota states
+  const [usageSnap, setUsageSnap] = useState<UsageDashboardSnapshot>(() => getUsageDashboardSnapshot());
+  const [elevenUsage, setElevenUsage] = useState<{
+    loading: boolean;
+    configured?: boolean;
+    ok?: boolean;
+    used?: number;
+    limit?: number;
+    remaining?: number;
+    tier?: string;
+    nextResetUnix?: number;
+    error?: string;
+  }>({ loading: false });
+
+  const refreshElevenUsage = async () => {
+    if (!api?.elevenlabsGetUsage) return;
+    setElevenUsage((prev) => ({ ...prev, loading: true }));
+    try {
+      const res = await api.elevenlabsGetUsage(elevenDraft.trim() || undefined);
+      setElevenUsage({ loading: false, ...(res || { configured: false }) });
+    } catch (_) {
+      setElevenUsage({ loading: false, configured: false });
+    }
+  };
+
+  useEffect(() => {
+    if (section !== 'Usage') return;
+    setUsageSnap(getUsageDashboardSnapshot());
+    refreshElevenUsage();
+    const onStorage = (e: StorageEvent) => {
+      if (!e.key || e.key === 'kibo_model_usage_v1' || e.key === 'kibo_gemini_tier') {
+        setUsageSnap(getUsageDashboardSnapshot());
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    const iv = setInterval(() => {
+      setUsageSnap(getUsageDashboardSnapshot());
+    }, 2000);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      clearInterval(iv);
+    };
+  }, [section]);
 
   const persistShortcuts = (next: ShortcutsConfigState) => {
     setShortcuts(next);
@@ -367,6 +419,16 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
           </svg>
         ),
       },
+      Usage: {
+        bg: '#6366F1',
+        svg: (
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+            <line x1="18" y1="20" x2="18" y2="10" />
+            <line x1="12" y1="20" x2="12" y2="4" />
+            <line x1="6" y1="20" x2="6" y2="14" />
+          </svg>
+        ),
+      },
       Account: {
         bg: '#0A84FF',
         svg: (
@@ -411,6 +473,7 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
     { id: 'GameHud', label: 'Game HUD' },
     { id: 'Voice', label: 'Voice & Audio' },
     { id: 'Shortcuts', label: 'Shortcuts & Safety' },
+    { id: 'Usage', label: 'Usage & Limits' },
     { id: 'Account', label: 'Account & Keys' },
   ];
 
@@ -1546,6 +1609,338 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
             </div>
           </>
         )}
+
+        {section === 'Usage' && (() => {
+          const liveRows = usageSnap.rows.filter((r) => r.spec.category === 'live');
+          const chatRows = usageSnap.rows.filter((r) => r.spec.category === 'chat');
+
+          const renderModelRow = (row: UsageDashboardSnapshot['rows'][number], isLast: boolean) => {
+            const pct =
+              row.rpdPercentUsed !== null
+                ? row.rpdPercentUsed
+                : row.tpmPercentNow !== null
+                ? row.tpmPercentNow
+                : 0;
+            const barColor =
+              row.status === 'exhausted' || row.status === 'cooldown'
+                ? '#F87171'
+                : row.status === 'busy'
+                ? '#F59E0B'
+                : '#E4E4E7';
+            const statusText =
+              row.status === 'exhausted'
+                ? 'Daily limit reached'
+                : row.status === 'cooldown'
+                ? `Cooldown ${row.cooldownSecLeft}s`
+                : row.status === 'busy'
+                ? 'High usage'
+                : 'Ready';
+            const statusColor =
+              row.status === 'exhausted' || row.status === 'cooldown'
+                ? '#FCA5A5'
+                : row.status === 'busy'
+                ? '#FCD34D'
+                : '#A1A1AA';
+
+            const headlineRight =
+              row.rpdLimit !== null && row.rpdRemaining !== null
+                ? `${row.rpdRemaining} / ${row.rpdLimit} left today`
+                : row.tpmLimit !== null
+                ? `${formatCompactNum(row.tpmNow)} / ${formatCompactNum(row.tpmLimit)} TPM`
+                : `${row.rpdUsed} req today`;
+
+            return (
+              <div
+                key={row.spec.id}
+                style={{
+                  padding: '13px 0',
+                  borderBottom: isLast ? 'none' : '1px solid rgba(255, 255, 255, 0.06)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 7,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 12 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span style={{ fontSize: 13, fontWeight: 600, color: '#F4F4F5' }}>{row.spec.displayName}</span>
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 600,
+                          color: statusColor,
+                          background: 'rgba(255, 255, 255, 0.06)',
+                          border: '1px solid rgba(255, 255, 255, 0.08)',
+                          borderRadius: 999,
+                          padding: '1px 7px',
+                        }}
+                      >
+                        {statusText}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 11.5, color: '#8E8E93', marginTop: 1 }}>{row.spec.role}</div>
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                      color: row.status === 'exhausted' ? '#FCA5A5' : '#F4F4F5',
+                      fontVariantNumeric: 'tabular-nums',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {headlineRight}
+                  </div>
+                </div>
+
+                {/* Minimal monochrome utilization bar */}
+                <div
+                  style={{
+                    width: '100%',
+                    height: 5,
+                    borderRadius: 999,
+                    background: 'rgba(255, 255, 255, 0.08)',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${Math.max(pct > 0 ? 3 : 0, Math.min(100, pct))}%`,
+                      height: '100%',
+                      borderRadius: 999,
+                      background: barColor,
+                      transition: 'width 0.25s ease',
+                    }}
+                  />
+                </div>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    fontSize: 11,
+                    color: '#8E8E93',
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                    <span>
+                      RPM: {row.rpmNow} / {row.rpmLimit === null ? 'Unlimited' : row.rpmLimit}
+                    </span>
+                    <span>
+                      TPM: {formatCompactNum(row.tpmNow)} / {row.tpmLimit === null ? 'Unlimited' : formatCompactNum(row.tpmLimit)}
+                    </span>
+                    <span>
+                      RPD: {row.rpdUsed} / {row.rpdLimit === null ? 'Unlimited' : row.rpdLimit}
+                    </span>
+                  </div>
+                  <span>{formatCompactNum(row.tokensToday)} tokens today</span>
+                </div>
+              </div>
+            );
+          };
+
+          const elPct =
+            elevenUsage.ok && elevenUsage.limit && elevenUsage.limit > 0
+              ? Math.min(100, ((elevenUsage.used || 0) / elevenUsage.limit) * 100)
+              : 0;
+          const elResetDate =
+            elevenUsage.nextResetUnix && elevenUsage.nextResetUnix > 0
+              ? new Date(elevenUsage.nextResetUnix * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+              : null;
+
+          return (
+            <>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700, letterSpacing: '-0.02em' }}>Model Usage</h2>
+                  <div style={{ fontSize: 12, color: '#8E8E93', marginTop: 2 }}>
+                    Kibo-active Gemini models · Daily counters reset in {usageSnap.resetsIn} (Midnight PT)
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {segmentedControl<GeminiPlanTier>(
+                    usageSnap.tier,
+                    [
+                      { value: 'free', label: 'Free Tier' },
+                      { value: 'paid', label: 'Paid Tier' },
+                    ],
+                    (nextTier) => {
+                      setGeminiPlanTier(nextTier);
+                      setUsageSnap(getUsageDashboardSnapshot());
+                    }
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => api?.openUrl?.('https://aistudio.google.com/rate-limit')}
+                    style={{
+                      height: 30,
+                      padding: '0 11px',
+                      borderRadius: 8,
+                      border: '1px solid rgba(255, 255, 255, 0.12)',
+                      background: 'rgba(255, 255, 255, 0.06)',
+                      color: '#F4F4F5',
+                      fontSize: 12,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Open AI Studio
+                  </button>
+                </div>
+              </div>
+
+              {/* Compact Today Summary */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10 }}>
+                <div style={{ background: '#242428', border: '1px solid rgba(255,255,255,0.07)', borderRadius: 12, padding: '12px 14px' }}>
+                  <div style={{ fontSize: 11, color: '#8E8E93', fontWeight: 600 }}>Requests Today</div>
+                  <div style={{ fontSize: 20, fontWeight: 700, color: '#FFFFFF', marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
+                    {usageSnap.totalRequestsToday}
+                  </div>
+                  <div style={{ fontSize: 11, color: '#71717A', marginTop: 2 }}>Across Kibo models</div>
+                </div>
+                <div style={{ background: '#242428', border: '1px solid rgba(255,255,255,0.07)', borderRadius: 12, padding: '12px 14px' }}>
+                  <div style={{ fontSize: 11, color: '#8E8E93', fontWeight: 600 }}>Tokens Today</div>
+                  <div style={{ fontSize: 20, fontWeight: 700, color: '#FFFFFF', marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
+                    {formatCompactNum(usageSnap.totalTokensToday)}
+                  </div>
+                  <div style={{ fontSize: 11, color: '#71717A', marginTop: 2 }}>Chat, voice &amp; Live</div>
+                </div>
+                <div style={{ background: '#242428', border: '1px solid rgba(255,255,255,0.07)', borderRadius: 12, padding: '12px 14px' }}>
+                  <div style={{ fontSize: 11, color: '#8E8E93', fontWeight: 600 }}>Live Sessions</div>
+                  <div style={{ fontSize: 20, fontWeight: 700, color: '#FFFFFF', marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
+                    {usageSnap.totalLiveSessionsToday}
+                  </div>
+                  <div style={{ fontSize: 11, color: '#71717A', marginTop: 2 }}>Unlimited RPD on 2.5</div>
+                </div>
+              </div>
+
+              <div>
+                <div style={groupLabelStyle}>Kibo Live Mode</div>
+                <div style={cardStyle}>
+                  {liveRows.map((row, idx) => renderModelRow(row, idx === liveRows.length - 1))}
+                </div>
+              </div>
+
+              <div>
+                <div style={groupLabelStyle}>Kibo Chat, Voice &amp; Vision</div>
+                <div style={cardStyle}>
+                  {chatRows.map((row, idx) => renderModelRow(row, idx === chatRows.length - 1))}
+                </div>
+              </div>
+
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, marginTop: 4 }}>
+                  <div style={{ ...groupLabelStyle, margin: 0 }}>ElevenLabs Voice Quota (Live)</div>
+                  <button
+                    type="button"
+                    onClick={refreshElevenUsage}
+                    disabled={elevenUsage.loading}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: '#A1A1AA',
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      cursor: elevenUsage.loading ? 'default' : 'pointer',
+                      padding: 0,
+                    }}
+                  >
+                    {elevenUsage.loading ? 'Checking...' : 'Refresh'}
+                  </button>
+                </div>
+                <div style={cardStyle}>
+                  {!elevenUsage.configured ? (
+                    <div style={{ ...rowStyle, borderBottom: 'none' }}>
+                      <div>
+                        <div style={{ fontSize: 13, fontWeight: 600 }}>No ElevenLabs Key Connected</div>
+                        <div style={{ fontSize: 11.5, color: '#8E8E93' }}>
+                          Add an ElevenLabs key in Account &amp; Keys to see exact remaining voice characters
+                        </div>
+                      </div>
+                    </div>
+                  ) : !elevenUsage.ok ? (
+                    <div style={{ ...rowStyle, borderBottom: 'none' }}>
+                      <div>
+                        <div style={{ fontSize: 13, fontWeight: 600 }}>ElevenLabs Subscription</div>
+                        <div style={{ fontSize: 11.5, color: '#8E8E93' }}>
+                          {elevenUsage.loading ? 'Fetching live character balance...' : `Could not fetch balance (${elevenUsage.error || 'offline'})`}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div style={{ padding: '13px 0', display: 'flex', flexDirection: 'column', gap: 7 }}>
+                      <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 12 }}>
+                        <div>
+                          <div style={{ fontSize: 13, fontWeight: 600, color: '#F4F4F5' }}>
+                            ElevenLabs ({String(elevenUsage.tier || 'free').toUpperCase()})
+                          </div>
+                          <div style={{ fontSize: 11.5, color: '#8E8E93' }}>
+                            Exact live account balance{elResetDate ? ` · Resets ${elResetDate}` : ''}
+                          </div>
+                        </div>
+                        <div style={{ fontSize: 12.5, fontWeight: 600, color: '#F4F4F5', fontVariantNumeric: 'tabular-nums' }}>
+                          {(elevenUsage.remaining || 0).toLocaleString()} chars left
+                        </div>
+                      </div>
+                      <div style={{ width: '100%', height: 5, borderRadius: 999, background: 'rgba(255,255,255,0.08)', overflow: 'hidden' }}>
+                        <div
+                          style={{
+                            width: `${Math.max(elPct > 0 ? 2 : 0, elPct)}%`,
+                            height: '100%',
+                            borderRadius: 999,
+                            background: elPct >= 95 ? '#F87171' : elPct >= 75 ? '#F59E0B' : '#E4E4E7',
+                          }}
+                        />
+                      </div>
+                      <div style={{ fontSize: 11, color: '#8E8E93', fontVariantNumeric: 'tabular-nums' }}>
+                        {(elevenUsage.used || 0).toLocaleString()} / {(elevenUsage.limit || 0).toLocaleString()} characters used
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  padding: '2px 2px 10px',
+                }}
+              >
+                <span style={{ fontSize: 11, color: '#71717A', lineHeight: 1.45 }}>
+                  Tracks every Gemini request made by Kibo on this PC. Google does not expose external API usage from other apps - check Open AI Studio for full account totals.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetLocalModelUsage();
+                    setUsageSnap(getUsageDashboardSnapshot());
+                  }}
+                  style={{
+                    height: 28,
+                    padding: '0 10px',
+                    borderRadius: 7,
+                    border: '1px solid rgba(255, 255, 255, 0.10)',
+                    background: 'transparent',
+                    color: '#A1A1AA',
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap',
+                    flexShrink: 0,
+                  }}
+                >
+                  Reset Local Counters
+                </button>
+              </div>
+            </>
+          );
+        })()}
 
         {section === 'Account' && (
           <>

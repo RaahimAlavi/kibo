@@ -98,6 +98,8 @@ export function initTauriBridge(): void {
       return null;
     },
     elevenlabsCheckStatus: () => invoke('elevenlabs_check_status'),
+    elevenlabsGetUsage: (apiKey?: string) =>
+      invoke('elevenlabs_get_usage', { apiKey: apiKey || null }),
 
     // Native WinRT Media & Audio Controls
     getNowPlaying: () => invoke('get_now_playing'),
