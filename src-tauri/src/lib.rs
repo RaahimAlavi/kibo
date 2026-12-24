@@ -833,6 +833,20 @@ fn set_live_mode_active(app: AppHandle, active: bool, track_cursor: Option<bool>
 }
 
 #[tauri::command]
+fn get_live_cursor_pos(app: AppHandle) -> Value {
+    let (cx, cy) = win32::get_cursor_pos();
+    let scale = app
+        .get_webview_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0)
+        .clamp(0.5, 4.0);
+    json!({
+        "x": ((cx as f64) / scale).round() as i32,
+        "y": ((cy as f64) / scale).round() as i32,
+    })
+}
+
+#[tauri::command]
 async fn capture_live_frame(
     app: AppHandle,
     last_hash: Option<String>,
@@ -2265,6 +2279,7 @@ pub fn run() {
             write_clipboard_text,
             capture_screen,
             capture_live_frame,
+            get_live_cursor_pos,
             set_live_mode_active,
             capture_glass_backdrop,
             type_text,

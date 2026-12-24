@@ -23,6 +23,7 @@ export type KiboLiveStatus =
   | 'error';
 
 export type LiveBoxPosition =
+  | 'detach'
   | 'notch'
   | 'bottom'
   | 'top-right'
@@ -38,24 +39,32 @@ export interface LiveUiConfig {
 }
 
 export const DEFAULT_LIVE_UI_CONFIG: LiveUiConfig = {
-  position: 'notch',
+  position: 'detach',
   widthPx: 400,
   fontSizePx: 13.5,
   durationSec: 10,
 };
 
+const VALID_POSITIONS: LiveBoxPosition[] = [
+  'detach',
+  'notch',
+  'bottom',
+  'top-right',
+  'top-left',
+  'bottom-right',
+  'cursor',
+];
+
 export function loadLiveUiConfig(): LiveUiConfig {
   try {
-    const raw = localStorage.getItem('kibo_live_ui_config');
+    const raw = localStorage.getItem('kibo_live_ui_config_v2');
     if (raw) {
       const p = JSON.parse(raw);
       return {
-        position: ['notch', 'bottom', 'top-right', 'top-left', 'bottom-right', 'cursor'].includes(p.position)
-          ? p.position
-          : 'notch',
-        widthPx: Math.max(240, Math.min(780, Number(p.widthPx) || 400)),
-        fontSizePx: Math.max(11, Math.min(24, Number(p.fontSizePx) || 13.5)),
-        durationSec: Math.max(0, Math.min(60, typeof p.durationSec === 'number' ? p.durationSec : 10)),
+        position: VALID_POSITIONS.includes(p.position) ? p.position : 'detach',
+        widthPx: Math.max(160, Math.min(1600, Number(p.widthPx) || 400)),
+        fontSizePx: Math.max(10, Math.min(96, Number(p.fontSizePx) || 13.5)),
+        durationSec: Math.max(0, Math.min(120, typeof p.durationSec === 'number' ? p.durationSec : 10)),
       };
     }
   } catch (_) {}
@@ -68,6 +77,11 @@ export interface LiveScreenBox {
   y: number;
   width?: number;
   height?: number;
+  boxWidthPx?: number;
+  boxHeightPx?: number;
+  fontSizePx?: number;
+  textAlign?: 'left' | 'center' | 'right';
+  borderless?: boolean;
   title?: string;
   text: string;
   kind: 'note' | 'pin' | 'action';
@@ -83,6 +97,7 @@ export interface KiboLiveState {
   screenEnabled: boolean;
   activeModel: string;
   replyText: string;
+  replyAnchor: { x: number; y: number } | null;
   lastAction: string;
   framesSent: number;
   error: string | null;
@@ -154,21 +169,22 @@ function buildLiveToolDeclarations() {
         {
           name: 'customize_kibo',
           description:
-            'Customize Kibo Live UI or appearance directly when the user asks (e.g. "make the text box larger", "make the font bigger", "move the box to the bottom", "put it in the top right", "make it follow my mouse", "dock it under the notch", "keep replies on screen longer", "switch to floating notch", "switch to guide mode").',
+            'Customize Kibo Live reply box or notch appearance directly (e.g. "make the text box larger/huge/smaller", "make the font 36px", "spawn near cursor and detach", "dock under notch", "move to bottom / top right / follow mouse", "keep replies longer", "switch to floating notch", "switch to guide mode"). No tiny size restrictions.',
           parameters: {
             type: 'OBJECT',
             properties: {
               sizePreset: {
                 type: 'STRING',
-                enum: ['smaller', 'larger', 'compact', 'medium', 'large', 'xlarge', 'reset'],
+                enum: ['smaller', 'larger', 'compact', 'medium', 'large', 'xlarge', 'huge', 'reset'],
                 description: 'Adjust the reply text box width and font size',
               },
-              widthPx: { type: 'NUMBER', description: 'Optional exact width in px (240-780)' },
-              fontSizePx: { type: 'NUMBER', description: 'Optional exact font size in px (11-24)' },
+              widthPx: { type: 'NUMBER', description: 'Optional exact width in px (160-1600)' },
+              fontSizePx: { type: 'NUMBER', description: 'Optional exact font size in px (10-96)' },
               position: {
                 type: 'STRING',
-                enum: ['notch', 'bottom', 'top-right', 'top-left', 'bottom-right', 'cursor'],
-                description: 'Where Kibo Live reply box sits on screen (default "notch")',
+                enum: ['detach', 'notch', 'bottom', 'top-right', 'top-left', 'bottom-right', 'cursor'],
+                description:
+                  '"detach" (default: spawns next to cursor and stays still), "notch" (under top notch), "bottom", "top-right", "top-left", "bottom-right", or "cursor" (continuous follow)',
               },
               durationSec: {
                 type: 'NUMBER',
@@ -194,21 +210,26 @@ function buildLiveToolDeclarations() {
         {
           name: 'pin_screen_note',
           description:
-            'ONLY call when the user EXPLICITLY asks to point at a button ("show me where X is") or pin notes/checklists onto the screen. NEVER call for normal replies or action confirmations.',
+            'Place or resize/update text boxes, big display titles, checklists, or button callouts anywhere in empty space on screen. Supports UNRESTRICTED font sizes (10-220px), widths (120-1600px), heights, centering, borderless giant text, and updateLatest=true to expand/move an existing box whenever the user says "make it bigger / huge / move it". NEVER call for casual chat replies.',
           parameters: {
             type: 'OBJECT',
             properties: {
-              text: { type: 'STRING', description: 'Concise text inside the pinned note' },
+              text: { type: 'STRING', description: 'Text to display inside the screen box' },
               title: { type: 'STRING', description: 'Optional short 1-3 word heading' },
-              target: { type: 'STRING', description: 'Optional exact visible UI label to frame' },
-              xNorm: { type: 'NUMBER', description: 'Optional screen X (0-1000)' },
-              yNorm: { type: 'NUMBER', description: 'Optional screen Y (0-1000)' },
+              target: { type: 'STRING', description: 'Optional exact visible UI label to frame with corner brackets' },
+              xNorm: { type: 'NUMBER', description: 'Screen X position (0-1000). Pick empty space on screen when user asks to write on screen.' },
+              yNorm: { type: 'NUMBER', description: 'Screen Y position (0-1000).' },
+              widthPx: { type: 'NUMBER', description: 'Unrestricted box width in px (120-1600)' },
+              heightPx: { type: 'NUMBER', description: 'Optional minimum box height in px (40-900)' },
+              fontSizePx: { type: 'NUMBER', description: 'Unrestricted font size in px (10-220). Go big (48-160) when user asks for large/huge text!' },
+              textAlign: { type: 'STRING', enum: ['left', 'center', 'right'] },
+              borderless: { type: 'BOOLEAN', description: 'Set true for clean giant floating text directly on screen with no box card' },
+              updateLatest: { type: 'BOOLEAN', description: 'Set true to resize, restyle, or move the existing pinned box without duplicating it' },
               keepExisting: {
                 type: 'BOOLEAN',
                 description: 'Default false. Set true only when placing multiple notes together.',
               },
             },
-            required: ['text'],
           },
         },
         {
@@ -573,6 +594,7 @@ export class KiboLiveSession {
     screenEnabled: true,
     activeModel: '',
     replyText: '',
+    replyAnchor: null,
     lastAction: '',
     framesSent: 0,
     error: null,
@@ -595,16 +617,16 @@ export class KiboLiveSession {
 
   public updateUiConfig(patch: Partial<LiveUiConfig>) {
     const next: LiveUiConfig = {
-      position: patch.position || this.state.uiConfig.position,
-      widthPx: Math.max(240, Math.min(780, Math.round(patch.widthPx ?? this.state.uiConfig.widthPx))),
+      position: patch.position && VALID_POSITIONS.includes(patch.position) ? patch.position : this.state.uiConfig.position,
+      widthPx: Math.max(160, Math.min(1600, Math.round(patch.widthPx ?? this.state.uiConfig.widthPx))),
       fontSizePx: Math.max(
-        11,
-        Math.min(24, Math.round((patch.fontSizePx ?? this.state.uiConfig.fontSizePx) * 2) / 2)
+        10,
+        Math.min(96, Math.round((patch.fontSizePx ?? this.state.uiConfig.fontSizePx) * 2) / 2)
       ),
-      durationSec: Math.max(0, Math.min(60, Math.round(patch.durationSec ?? this.state.uiConfig.durationSec))),
+      durationSec: Math.max(0, Math.min(120, Math.round(patch.durationSec ?? this.state.uiConfig.durationSec))),
     };
     try {
-      localStorage.setItem('kibo_live_ui_config', JSON.stringify(next));
+      localStorage.setItem('kibo_live_ui_config_v2', JSON.stringify(next));
     } catch (_) {}
     if (this.state.active) {
       (window as any).kiboAPI?.setLiveModeActive?.(true, next.position === 'cursor');
@@ -726,6 +748,13 @@ export class KiboLiveSession {
       return false;
     }
 
+    try {
+      const pos = await (window as any).kiboAPI?.getLiveCursorPos?.();
+      if (pos && typeof pos.x === 'number' && typeof pos.y === 'number') {
+        this.lastCursorPos = { x: pos.x, y: pos.y };
+      }
+    } catch (_) {}
+
     this.emit({
       active: true,
       status: 'connecting',
@@ -733,6 +762,7 @@ export class KiboLiveSession {
       micMuted: false,
       screenEnabled: true,
       replyText: '',
+      replyAnchor: { ...this.lastCursorPos },
       lastAction: 'Connecting...',
       framesSent: 0,
       error: null,
@@ -782,8 +812,8 @@ export class KiboLiveSession {
       `You see live screen frames and hear the user speak. Your reply is displayed as clean text inside Kibo's notch card.`,
       `RULES:`,
       `1. Reply naturally and concisely (1-2 short sentences). Never narrate your internal reasoning or meta-commentary.`,
-      `2. NEVER call pin_screen_note for normal replies or action confirmations. ONLY call pin_screen_note if the user explicitly asks to point out a button or pin notes on screen.`,
-      `3. If the user asks to customize Kibo or the Live box (e.g. "make the text box larger", "make the font bigger", "move it to the bottom / top right / follow cursor", "keep replies visible longer", "switch to floating notch", "switch to guide mode"), call customize_kibo immediately!`,
+      `2. NEVER call pin_screen_note for normal replies or action confirmations. ONLY call pin_screen_note when the user explicitly asks to write/display text on screen, make a big banner/note in empty space, or point at a button. There are NO tiny size limits - pass large fontSizePx (e.g. 48, 84, 140) and widthPx (e.g. 600, 1000) or updateLatest: true when asked to make a screen box bigger or huge!`,
+      `3. If the user asks to customize Kibo or the Live reply box (e.g. "make the text box larger/huge/smaller", "make the font bigger", "spawn near cursor and detach", "dock under notch", "move it to the bottom / top right / follow cursor", "keep replies visible longer", "switch to floating notch", "switch to guide mode"), call customize_kibo immediately!`,
       `4. In Co-Pilot mode, execute PC actions right away:`,
       `   - Open app or URL -> ALWAYS call open_app_or_url(target) whenever the user says "open <app>" or "launch <app>" - NEVER just reply "it's already open" because of a taskbar icon or older screen frame! open_app_or_url automatically restores minimized windows or launches the app fresh.`,
       `   - Close app/window -> close_app(appName) (NEVER Alt+F4). Pass "active" to close the front window, or the app name like "chrome", "notepad", "discord", "paint".`,
@@ -998,6 +1028,12 @@ export class KiboLiveSession {
         if (rms > 0.022) {
           if (now - this.userJustSpokeAt > 1800) {
             this.forceNextFrame = true;
+            // Refresh cursor snapshot once on speech onset (zero 30fps polling) for Spawn-at-Cursor & Detach
+            (window as any).kiboAPI?.getLiveCursorPos?.().then((pos: any) => {
+              if (pos && typeof pos.x === 'number' && typeof pos.y === 'number') {
+                this.lastCursorPos = { x: pos.x, y: pos.y };
+              }
+            }).catch(() => {});
             // Immediately capture a fresh screen frame when the user starts speaking so Gemini never acts on a stale frame
             this.captureAndSendFrameNow();
           }
@@ -1048,6 +1084,9 @@ export class KiboLiveSession {
         if (frame?.ok) {
           if (frame.screenWidth && frame.screenHeight) {
             this.lastScreenSize = { w: frame.screenWidth, h: frame.screenHeight };
+          }
+          if (typeof frame.cursorX === 'number' && typeof frame.cursorY === 'number') {
+            this.lastCursorPos = { x: frame.cursorX, y: frame.cursorY };
           }
           if (frame.hash) {
             this.lastScreenHash = String(frame.hash);
@@ -1111,10 +1150,12 @@ export class KiboLiveSession {
           ? (prev + (needsSpace ? ' ' : '') + cleaned).slice(-600)
           : cleaned.trimStart();
         if (nextReply.trim().length > 0) {
+          const isFreshTurn = !this.turnReplyStarted;
           this.turnReplyStarted = true;
           this.emit({
             status: 'responding',
             replyText: nextReply,
+            ...(isFreshTurn ? { replyAnchor: { ...this.lastCursorPos } } : {}),
           });
         }
       }
@@ -1181,6 +1222,9 @@ export class KiboLiveSession {
       if (frame?.ok) {
         if (frame.screenWidth && frame.screenHeight) {
           this.lastScreenSize = { w: frame.screenWidth, h: frame.screenHeight };
+        }
+        if (typeof frame.cursorX === 'number' && typeof frame.cursorY === 'number') {
+          this.lastCursorPos = { x: frame.cursorX, y: frame.cursorY };
         }
         if (frame.hash) this.lastScreenHash = String(frame.hash);
         if (frame.base64 && this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -1307,11 +1351,11 @@ export class KiboLiveSession {
       const patch: Partial<LiveUiConfig> = {};
       const preset = String(args.sizePreset || '').toLowerCase();
       if (preset === 'larger') {
-        patch.widthPx = Math.min(760, cur.widthPx + 110);
-        patch.fontSizePx = Math.min(22, cur.fontSizePx + 2);
+        patch.widthPx = Math.min(1600, Math.round(cur.widthPx * 1.35 + 40));
+        patch.fontSizePx = Math.min(96, Math.round((cur.fontSizePx * 1.25 + 2) * 2) / 2);
       } else if (preset === 'smaller') {
-        patch.widthPx = Math.max(240, cur.widthPx - 90);
-        patch.fontSizePx = Math.max(11, cur.fontSizePx - 2);
+        patch.widthPx = Math.max(160, Math.round(cur.widthPx * 0.78));
+        patch.fontSizePx = Math.max(10, Math.round((cur.fontSizePx * 0.85) * 2) / 2);
       } else if (preset === 'compact') {
         patch.widthPx = 280;
         patch.fontSizePx = 12;
@@ -1319,11 +1363,14 @@ export class KiboLiveSession {
         patch.widthPx = 400;
         patch.fontSizePx = 13.5;
       } else if (preset === 'large') {
-        patch.widthPx = 520;
-        patch.fontSizePx = 15;
-      } else if (preset === 'xlarge') {
-        patch.widthPx = 660;
+        patch.widthPx = 580;
         patch.fontSizePx = 18;
+      } else if (preset === 'xlarge') {
+        patch.widthPx = 820;
+        patch.fontSizePx = 26;
+      } else if (preset === 'huge') {
+        patch.widthPx = 1120;
+        patch.fontSizePx = 40;
       } else if (preset === 'reset') {
         Object.assign(patch, DEFAULT_LIVE_UI_CONFIG);
       }
@@ -1332,11 +1379,49 @@ export class KiboLiveSession {
       if (typeof args.durationSec === 'number') patch.durationSec = args.durationSec;
       if (typeof args.position === 'string') {
         const p = args.position as LiveBoxPosition;
-        if (['notch', 'bottom', 'top-right', 'top-left', 'bottom-right', 'cursor'].includes(p)) {
+        if (VALID_POSITIONS.includes(p)) {
           patch.position = p;
         }
       }
       const updated = this.updateUiConfig(patch);
+
+      // If user asked to make it larger/smaller/huge while a pinned screen box exists, scale the latest box too!
+      if (
+        this.state.boxes.length > 0 &&
+        (preset === 'larger' || preset === 'smaller' || preset === 'huge' || preset === 'xlarge' || typeof args.fontSizePx === 'number' || typeof args.widthPx === 'number')
+      ) {
+        const idx = this.state.boxes.length - 1;
+        const latest = this.state.boxes[idx];
+        const curFont = latest.fontSizePx || updated.fontSizePx;
+        const curW = latest.boxWidthPx || updated.widthPx;
+        const nextFont =
+          typeof args.fontSizePx === 'number'
+            ? Math.max(10, Math.min(220, args.fontSizePx))
+            : preset === 'huge'
+            ? Math.max(curFont, 84)
+            : preset === 'xlarge'
+            ? Math.max(curFont, 54)
+            : preset === 'larger'
+            ? Math.min(220, Math.round(curFont * 1.45 + 6))
+            : preset === 'smaller'
+            ? Math.max(10, Math.round(curFont * 0.72))
+            : curFont;
+        const nextW =
+          typeof args.widthPx === 'number'
+            ? Math.max(120, Math.min(1600, args.widthPx))
+            : preset === 'huge'
+            ? Math.max(curW, 920)
+            : preset === 'xlarge'
+            ? Math.max(curW, 680)
+            : preset === 'larger'
+            ? Math.min(1600, Math.round(curW * 1.4 + 80))
+            : preset === 'smaller'
+            ? Math.max(140, Math.round(curW * 0.75))
+            : curW;
+        const nextBoxes = [...this.state.boxes];
+        nextBoxes[idx] = { ...latest, fontSizePx: nextFont, boxWidthPx: nextW };
+        this.emit({ boxes: nextBoxes });
+      }
 
       if (args.mode === 'copilot' || args.mode === 'guide') {
         this.setMode(args.mode);
@@ -1357,6 +1442,57 @@ export class KiboLiveSession {
     }
 
     if (name === 'pin_screen_note') {
+      const sw = this.lastScreenSize.w || window.screen.width || 1920;
+      const sh = this.lastScreenSize.h || window.screen.height || 1080;
+      const updateLatest = args.updateLatest === true;
+      const boxWidthPx =
+        typeof args.widthPx === 'number' && Number.isFinite(args.widthPx)
+          ? Math.max(120, Math.min(sw - 24, Math.round(args.widthPx)))
+          : undefined;
+      const boxHeightPx =
+        typeof args.heightPx === 'number' && Number.isFinite(args.heightPx)
+          ? Math.max(40, Math.min(sh - 80, Math.round(args.heightPx)))
+          : undefined;
+      const fontSizePx =
+        typeof args.fontSizePx === 'number' && Number.isFinite(args.fontSizePx)
+          ? Math.max(10, Math.min(220, Math.round(args.fontSizePx)))
+          : undefined;
+      const textAlign =
+        args.textAlign === 'center' || args.textAlign === 'right' || args.textAlign === 'left'
+          ? args.textAlign
+          : undefined;
+      const borderless = typeof args.borderless === 'boolean' ? args.borderless : undefined;
+
+      // Update/resize/move the existing pinned box cleanly when requested
+      if (updateLatest && this.state.boxes.length > 0) {
+        const idx = this.state.boxes.length - 1;
+        const prev = this.state.boxes[idx];
+        const nextX =
+          typeof args.xNorm === 'number' && Number.isFinite(args.xNorm)
+            ? Math.round((Math.max(0, Math.min(1000, args.xNorm)) / 1000) * sw)
+            : prev.x;
+        const nextY =
+          typeof args.yNorm === 'number' && Number.isFinite(args.yNorm)
+            ? Math.round((Math.max(0, Math.min(1000, args.yNorm)) / 1000) * sh)
+            : prev.y;
+        const nextBoxes = [...this.state.boxes];
+        nextBoxes[idx] = {
+          ...prev,
+          x: nextX,
+          y: nextY,
+          text: typeof args.text === 'string' && args.text.trim() ? args.text.trim() : prev.text,
+          title: typeof args.title === 'string' ? args.title.trim() || undefined : prev.title,
+          boxWidthPx: boxWidthPx ?? prev.boxWidthPx,
+          boxHeightPx: boxHeightPx ?? prev.boxHeightPx,
+          fontSizePx: fontSizePx ?? prev.fontSizePx,
+          textAlign: textAlign ?? prev.textAlign,
+          borderless: borderless ?? prev.borderless,
+        };
+        this.emit({ boxes: nextBoxes });
+        this.setActionToast('Updated screen box', 2200);
+        return { ok: true, updated: true };
+      }
+
       const text = String(args.text || '').trim();
       if (!text) return { ok: false, error: 'Missing text' };
       const title = args.title ? String(args.title).trim() : undefined;
@@ -1372,6 +1508,11 @@ export class KiboLiveSession {
               y: box.y,
               width: box.w,
               height: box.h,
+              boxWidthPx,
+              boxHeightPx,
+              fontSizePx,
+              textAlign,
+              borderless,
               title: title || box.label,
               text,
               kind: 'pin',
@@ -1390,12 +1531,15 @@ export class KiboLiveSession {
         Number.isFinite(args.xNorm) &&
         Number.isFinite(args.yNorm)
       ) {
-        const sw = this.lastScreenSize.w || window.screen.width || 1920;
-        const sh = this.lastScreenSize.h || window.screen.height || 1080;
         this.pushBox(
           {
             x: Math.round((Math.max(0, Math.min(1000, args.xNorm)) / 1000) * sw),
             y: Math.round((Math.max(0, Math.min(1000, args.yNorm)) / 1000) * sh),
+            boxWidthPx,
+            boxHeightPx,
+            fontSizePx,
+            textAlign,
+            borderless,
             title,
             text,
             kind: 'note',
@@ -1403,16 +1547,20 @@ export class KiboLiveSession {
           },
           keepExisting
         );
-        this.setActionToast('Pinned note', 2200);
+        this.setActionToast('Placed on screen', 2200);
         return { ok: true };
       }
 
       const existingCount = keepExisting ? this.state.boxes.filter((b) => b.kind === 'note').length : 0;
-      const sw = this.lastScreenSize.w || window.screen.width || 1920;
       this.pushBox(
         {
-          x: Math.round(sw - 310),
-          y: 72 + existingCount * 82,
+          x: Math.round(sw * 0.72),
+          y: 96 + existingCount * 88,
+          boxWidthPx,
+          boxHeightPx,
+          fontSizePx,
+          textAlign,
+          borderless,
           title,
           text,
           kind: 'note',
@@ -1420,7 +1568,7 @@ export class KiboLiveSession {
         },
         keepExisting
       );
-      this.setActionToast('Pinned note', 2200);
+      this.setActionToast('Placed on screen', 2200);
       return { ok: true };
     }
 

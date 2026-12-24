@@ -146,6 +146,7 @@ export function initTauriBridge(): void {
     captureScreen: () => invoke('capture_screen'),
     captureLiveFrame: (lastHash?: string | null, force = false) =>
       invoke('capture_live_frame', { lastHash: lastHash || null, force: Boolean(force) }),
+    getLiveCursorPos: () => invoke<{ x: number; y: number }>('get_live_cursor_pos'),
     setLiveModeActive: (active: boolean, trackCursor = false) =>
       invoke('set_live_mode_active', { active: Boolean(active), trackCursor: Boolean(trackCursor) }),
     captureGlassBackdrop: (width = 860, height = 480) =>

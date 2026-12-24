@@ -2272,6 +2272,9 @@ pub fn capture_live_frame_json(
 
     let logical_w = ((width as f64) / safe_scale).round() as i32;
     let logical_h = ((height as f64) / safe_scale).round() as i32;
+    let (raw_cx, raw_cy) = get_cursor_pos();
+    let logical_cx = ((raw_cx as f64) / safe_scale).round() as i32;
+    let logical_cy = ((raw_cy as f64) / safe_scale).round() as i32;
 
     if !force && last_hash == Some(hash) {
         return serde_json::json!({
@@ -2280,6 +2283,8 @@ pub fn capture_live_frame_json(
             "hash": hash.to_string(),
             "screenWidth": logical_w,
             "screenHeight": logical_h,
+            "cursorX": logical_cx,
+            "cursorY": logical_cy,
             "fgApp": fg.proc_name,
             "fgTitle": fg.title,
         });
@@ -2325,6 +2330,8 @@ pub fn capture_live_frame_json(
         "height": final_img.height(),
         "screenWidth": logical_w,
         "screenHeight": logical_h,
+        "cursorX": logical_cx,
+        "cursorY": logical_cy,
         "fgApp": fg.proc_name,
         "fgTitle": fg.title,
     })

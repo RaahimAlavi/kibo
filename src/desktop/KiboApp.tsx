@@ -4182,6 +4182,11 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     setIsHovered(true);
     if (leaveCollapseTimerRef.current) clearTimeout(leaveCollapseTimerRef.current);
 
+    // Silent Live Mode notch: never run hover-hold wake animation, glass capture, or notch expand SFX!
+    if (liveActiveRef.current) {
+      return;
+    }
+
     // Capture live blurred desktop backdrop right before the notch expands so glass reflects what is actually behind it
     if (glassEnabled && !isExpanded && !showMediaNotch) {
       refreshGlassBackdrop(false);
@@ -9765,7 +9770,8 @@ export const KiboApp: React.FC<KiboAppProps> = ({
   const hasLiveOverlay =
     liveState.boxes.length > 0 ||
     (liveState.active &&
-      (liveState.uiConfig.position === 'bottom' ||
+      (liveState.uiConfig.position === 'detach' ||
+        liveState.uiConfig.position === 'bottom' ||
         liveState.uiConfig.position === 'bottom-right' ||
         liveState.uiConfig.position === 'cursor'));
 
@@ -16105,15 +16111,18 @@ export const KiboApp: React.FC<KiboAppProps> = ({
             const rectTop = Math.max(4, Math.round(b.y - rectH / 2));
             const bracketColor = 'rgba(255, 255, 255, 0.86)';
             const tick = 9;
-            const noteMaxW = Math.min(420, Math.max(260, liveState.uiConfig.widthPx));
+            const fontSize = b.fontSizePx || liveState.uiConfig.fontSizePx;
+            const maxBoxW = Math.min(vw - 28, b.boxWidthPx || Math.max(320, liveState.uiConfig.widthPx));
+            const padY = Math.max(10, Math.round(fontSize * 0.42));
+            const padX = Math.max(14, Math.round(fontSize * 0.62));
             const noteLeft = b.hasRect
-              ? Math.min(vw - noteMaxW - 14, Math.max(12, rectLeft))
-              : Math.min(vw - noteMaxW - 14, Math.max(12, Math.round(b.x)));
+              ? Math.min(vw - Math.min(maxBoxW, 380) - 14, Math.max(14, rectLeft))
+              : Math.min(vw - Math.min(maxBoxW, 240) - 14, Math.max(14, Math.round(b.x)));
             const noteTop = b.hasRect
               ? rectTop > 80
                 ? rectTop - 54
                 : Math.min(vh - 96, rectTop + rectH + 8)
-              : Math.min(vh - 104, Math.max(54, Math.round(b.y)));
+              : Math.min(vh - 80, Math.max(54, Math.round(b.y)));
 
             return (
               <React.Fragment key={b.id}>
@@ -16139,38 +16148,48 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                       position: 'fixed',
                       left: noteLeft,
                       top: noteTop,
-                      maxWidth: noteMaxW,
-                      padding: '10px 14px',
-                      borderRadius: 16,
-                      background: notchStyle === 'floating' ? 'rgba(11, 12, 15, 0.96)' : '#0A0A0D',
-                      border: '1px solid rgba(255, 255, 255, 0.12)',
-                      boxShadow: '0 14px 36px rgba(0, 0, 0, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.08)',
+                      width: b.boxWidthPx ? Math.min(vw - noteLeft - 14, b.boxWidthPx) : 'max-content',
+                      minHeight: b.boxHeightPx ? Math.min(vh - noteTop - 16, b.boxHeightPx) : undefined,
+                      maxWidth: Math.min(vw - noteLeft - 14, maxBoxW),
+                      padding: b.borderless ? '4px 8px' : `${padY}px ${padX}px`,
+                      borderRadius: b.borderless ? 0 : Math.min(28, Math.max(14, Math.round(fontSize * 0.65))),
+                      background: b.borderless
+                        ? 'transparent'
+                        : notchStyle === 'floating'
+                        ? 'rgba(11, 12, 15, 0.96)'
+                        : '#0A0A0D',
+                      border: b.borderless ? 'none' : '1px solid rgba(255, 255, 255, 0.12)',
+                      boxShadow: b.borderless
+                        ? 'none'
+                        : '0 14px 36px rgba(0, 0, 0, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.08)',
+                      textShadow: b.borderless ? '0 3px 18px rgba(0, 0, 0, 0.85)' : undefined,
                       color: '#F4F4F5',
                       fontFamily: 'inherit',
-                      fontSize: liveState.uiConfig.fontSizePx,
-                      lineHeight: 1.46,
-                      letterSpacing: '-0.01em',
+                      fontSize,
+                      fontWeight: fontSize >= 28 ? 700 : 500,
+                      lineHeight: fontSize >= 32 ? 1.15 : 1.46,
+                      letterSpacing: fontSize >= 28 ? '-0.025em' : '-0.01em',
+                      textAlign: b.textAlign || 'left',
                       whiteSpace: 'pre-wrap',
                       wordBreak: 'break-word',
+                      display: b.boxHeightPx ? 'flex' : 'block',
+                      flexDirection: b.boxHeightPx ? 'column' : undefined,
+                      justifyContent: b.boxHeightPx ? 'center' : undefined,
                     }}
                   >
                     {b.title && (
                       <div
                         style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 6,
-                          fontSize: Math.max(11, liveState.uiConfig.fontSizePx - 1.5),
+                          fontSize: Math.max(11, Math.round(fontSize * 0.72)),
                           fontWeight: 600,
-                          color: '#FFFFFF',
+                          color: '#A1A1AA',
                           marginBottom: 3,
                         }}
                       >
-                        <KiboLogoIcon size={15} />
-                        <span>{b.title}</span>
+                        {b.title}
                       </div>
                     )}
-                    <div style={{ color: '#E4E4E7' }}>{b.text}</div>
+                    <div style={{ color: '#F4F4F5' }}>{b.text}</div>
                   </div>
                 )}
               </React.Fragment>
@@ -16179,13 +16198,13 @@ export const KiboApp: React.FC<KiboAppProps> = ({
         </div>
       )}
 
-      {/* Kibo Live Native Reply Card: matches Kibo's matte notch design, voice-customizable size & position */}
+      {/* Kibo Live Native Reply Card: pure matte typography (no Kibo avatar), spawns near cursor & detaches by default */}
       {!isSettingsOnlyWindow &&
         !isExpanded &&
         (Boolean(liveState.error) ||
           (liveState.active && Boolean(liveState.replyText || liveState.lastAction))) && (() => {
           const cfg = liveState.uiConfig;
-          const pos = cfg.position;
+          const pos = liveState.error && !liveState.active ? 'notch' : cfg.position;
           const cardBg = liveState.error
             ? '#1A1113'
             : notchStyle === 'floating'
@@ -16194,9 +16213,20 @@ export const KiboApp: React.FC<KiboAppProps> = ({
           const cardBorder = liveState.error
             ? '1px solid rgba(248, 113, 113, 0.28)'
             : '1px solid rgba(255, 255, 255, 0.12)';
+          const vw = window.innerWidth || 1920;
+          const vh = window.innerHeight || 1080;
+          const clampedMaxW = Math.min(vw - 28, cfg.widthPx);
 
           let posStyle: React.CSSProperties;
-          if (pos === 'bottom') {
+          if (pos === 'detach') {
+            const anchor = liveState.replyAnchor || liveCursorCoordRef.current;
+            const rawX = anchor.x + 22;
+            const rawY = anchor.y + 18;
+            const estW = Math.min(clampedMaxW, 380);
+            const left = rawX + estW > vw - 16 ? Math.max(16, anchor.x - estW - 18) : Math.max(16, rawX);
+            const top = rawY + 110 > vh - 58 ? Math.max(58, anchor.y - 96) : Math.max(58, rawY);
+            posStyle = { left: Math.round(left), top: Math.round(top) };
+          } else if (pos === 'bottom') {
             posStyle = { left: '50%', bottom: 58, transform: 'translateX(-50%)' };
           } else if (pos === 'top-right') {
             posStyle = { top: 20, right: 20 };
@@ -16205,12 +16235,10 @@ export const KiboApp: React.FC<KiboAppProps> = ({
           } else if (pos === 'bottom-right') {
             posStyle = { bottom: 58, right: 20 };
           } else if (pos === 'cursor') {
-            const vw = window.innerWidth || 1920;
-            const vh = window.innerHeight || 1080;
             const cur = liveCursorCoordRef.current;
             const rawX = cur.x + 18;
             const rawY = cur.y + 18;
-            const initX = rawX + cfg.widthPx > vw - 14 ? Math.max(14, cur.x - cfg.widthPx - 14) : Math.max(14, rawX);
+            const initX = rawX + clampedMaxW > vw - 14 ? Math.max(14, cur.x - clampedMaxW - 14) : Math.max(14, rawX);
             const initY = rawY + 120 > vh - 14 ? Math.max(54, cur.y - 94) : Math.max(54, rawY);
             posStyle = {
               top: 0,
@@ -16219,7 +16247,6 @@ export const KiboApp: React.FC<KiboAppProps> = ({
               willChange: 'transform',
             };
           } else {
-            // Default: cleanly anchored right under Kibo's top notch (zero lag, zero fullscreen resize)
             const topOffset = (notchStyle === 'floating' ? floatingTopOffset : 0) + notchShellHeight + 8;
             posStyle = { left: '50%', top: topOffset, transform: 'translateX(-50%)' };
           }
@@ -16231,10 +16258,10 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                 position: 'fixed',
                 ...posStyle,
                 width: 'max-content',
-                minWidth: Math.min(200, cfg.widthPx),
-                maxWidth: cfg.widthPx,
-                padding: '11px 16px',
-                borderRadius: 18,
+                minWidth: Math.min(140, clampedMaxW),
+                maxWidth: clampedMaxW,
+                padding: '10px 15px',
+                borderRadius: 16,
                 background: cardBg,
                 border: cardBorder,
                 boxShadow: '0 18px 42px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.08)',
@@ -16248,33 +16275,27 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                 wordBreak: 'break-word',
                 pointerEvents: 'none',
                 zIndex: 9960,
-                display: 'flex',
-                alignItems: 'flex-start',
-                gap: 10,
               }}
             >
-              <KiboLogoIcon size={20} className="kibo-pill-avatar" />
-              <div style={{ minWidth: 0, flex: 1 }}>
-                {liveState.error ? (
-                  <div>{liveState.error}</div>
-                ) : (
-                  <>
-                    {liveState.lastAction && (
-                      <div
-                        style={{
-                          fontSize: Math.max(10.5, cfg.fontSizePx - 2.5),
-                          fontWeight: 600,
-                          color: '#A1A1AA',
-                          marginBottom: liveState.replyText ? 3 : 0,
-                        }}
-                      >
-                        {liveState.lastAction}
-                      </div>
-                    )}
-                    {liveState.replyText && <div>{liveState.replyText}</div>}
-                  </>
-                )}
-              </div>
+              {liveState.error ? (
+                <div>{liveState.error}</div>
+              ) : (
+                <>
+                  {liveState.lastAction && (
+                    <div
+                      style={{
+                        fontSize: Math.max(10.5, cfg.fontSizePx - 2.5),
+                        fontWeight: 600,
+                        color: '#A1A1AA',
+                        marginBottom: liveState.replyText ? 3 : 0,
+                      }}
+                    >
+                      {liveState.lastAction}
+                    </div>
+                  )}
+                  {liveState.replyText && <div>{liveState.replyText}</div>}
+                </>
+              )}
             </div>
           );
         })()}
