@@ -5949,7 +5949,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     : showMediaNotch
     ? 376
     : isLiveNotchActive
-    ? liveState.boxes.length > 0 ? 372 : 324
+    ? liveState.boxes.length > 0 ? 434 : 388
     : showVolumeHudInNotch
     ? 252
     : showGameHudInNotch
@@ -10676,6 +10676,34 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                     size={11}
                     color={liveState.micMuted ? '#71717A' : '#E4E4E7'}
                   />
+                </button>
+
+                <button
+                  type="button"
+                  title={
+                    liveState.watchMode
+                      ? 'Watch Mode ON: auto-reacts when screen changes (click to turn off)'
+                      : 'Watch Mode OFF: click to auto-watch and react to screen changes'
+                  }
+                  onClick={() => kiboLiveSession.setWatchMode(!liveState.watchMode)}
+                  style={{
+                    height: 22,
+                    padding: '0 8px',
+                    borderRadius: 999,
+                    border: liveState.watchMode
+                      ? '1px solid rgba(255, 255, 255, 0.30)'
+                      : '1px solid rgba(255, 255, 255, 0.10)',
+                    background: liveState.watchMode
+                      ? '#F4F4F5'
+                      : 'rgba(255, 255, 255, 0.05)',
+                    color: liveState.watchMode ? '#0A0A0D' : '#A1A1AA',
+                    fontFamily: 'inherit',
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {liveState.watchMode ? 'Watching' : 'Watch'}
                 </button>
 
                 <button

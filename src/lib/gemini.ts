@@ -847,6 +847,111 @@ export async function callGeminiWithFallback(
   throw lastError || new Error('All fallback models exhausted or rate-limited (429).');
 }
 
+export const DEEP_THINK_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-flash-latest',
+];
+
+/**
+ * Dual-Brain high-intelligence reasoning call for Kibo Live.
+ * Escalates clever, obscure, analytical, visual-puzzle, math, or coding tasks from the fast audio model
+ * to a full reasoning model with crisp full-res screenshot vision and zero hardcoded domains.
+ */
+export async function askDeepThinkBrain(opts: {
+  apiKey: string;
+  task: string;
+  screenshotDataUrl?: string;
+  creativity?: 'precise' | 'balanced' | 'creative';
+}): Promise<{ ok: boolean; answer: string; modelUsed?: string; error?: string }> {
+  const cleanKey = String(opts.apiKey || '').trim();
+  const cleanTask = String(opts.task || '').trim();
+  if (!cleanKey || !cleanTask) {
+    return { ok: false, answer: '', error: 'Missing API key or task.' };
+  }
+
+  const creativity = opts.creativity || 'balanced';
+  const temperature = creativity === 'creative' ? 1.0 : creativity === 'precise' ? 0.25 : 0.65;
+
+  const sysPrompt = [
+    'You are Kibo Deep Think, a sharp high-intelligence reasoning engine assisting Kibo Live on Windows.',
+    'RULES:',
+    '1. Think past obvious, generic, textbook top-10 answers. When asked for rare, obscure, clever, creative, or hard-to-guess valid answers, pick genuinely specific, lesser-known, 100% valid ones.',
+    '2. When a screenshot is attached, read EVERY visible clue closely (small text, letter counts/blanks, partial drawings, code errors, numbers, UI context).',
+    '3. Return a crisp, directly usable final answer (no meta-commentary, no filler, no chain-of-thought narration).',
+  ].join('\n');
+
+  const userParts: any[] = [];
+  if (opts.screenshotDataUrl && opts.screenshotDataUrl.includes('base64,')) {
+    const [meta, b64] = opts.screenshotDataUrl.split('base64,');
+    const mimeMatch = meta.match(/data:([^;]+);/i);
+    userParts.push({
+      inlineData: {
+        mimeType: mimeMatch ? mimeMatch[1] : 'image/jpeg',
+        data: b64,
+      },
+    });
+  }
+  userParts.push({ text: cleanTask });
+
+  const activeModels = DEEP_THINK_MODELS.filter((m) => !isModelCoolingDown(m));
+  const pool = activeModels.length > 0 ? activeModels : DEEP_THINK_MODELS;
+  let lastErr = 'All reasoning models unavailable.';
+
+  for (const model of pool) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+      const body: Record<string, any> = {
+        systemInstruction: { parts: [{ text: sysPrompt }] },
+        contents: [{ role: 'user', parts: userParts }],
+        generationConfig: {
+          temperature,
+          maxOutputTokens: 512,
+        },
+      };
+
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(14_000),
+      });
+
+      if (res.status === 429 || res.status === 503 || res.status === 500 || res.status === 404 || res.status === 400) {
+        const coolMs = res.status === 404 ? 600_000 : 35_000;
+        setModelCooldown(model, coolMs);
+        if (res.status === 429) recordGeminiRateLimit(model, coolMs);
+        lastErr = `HTTP ${res.status} on ${model}`;
+        continue;
+      }
+
+      if (!res.ok) {
+        lastErr = `HTTP ${res.status}`;
+        continue;
+      }
+
+      const data = await res.json();
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const answer = parts
+        .filter((p: any) => p?.thought !== true && typeof p?.text === 'string')
+        .map((p: any) => p.text)
+        .join('')
+        .trim();
+
+      if (!answer) continue;
+
+      recordGeminiRestUsage(model, data?.usageMetadata, Math.max(400, Math.round(answer.length / 3) + 500));
+      return { ok: true, answer, modelUsed: model };
+    } catch (err: any) {
+      lastErr = String(err?.message || 'Timeout');
+    }
+  }
+
+  return { ok: false, answer: '', error: lastErr };
+}
+
 /**
  * 0ms local fast-path router for common desktop commands so Kibo reacts instantly without waiting on cloud APIs.
  */

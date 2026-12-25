@@ -2250,15 +2250,16 @@ pub fn capture_live_frame_json(
         Err(e) => return serde_json::json!({ "ok": false, "error": e }),
     };
 
-    // Fast 10x6 quantized grid FNV-1a perceptual hash (ignores minor 1-2 LSB subpixel noise)
+    // Dense 24x16 (384-point) quantized perceptual hash across 6%..95% of height (skips Kibo's own top notch
+    // so notch status updates never cause false Watch Mode loops, while catching thin strokes & small text edits!)
     let mut hash: u64 = 0xcbf29ce484222325;
     let w_usize = width as usize;
     let h_usize = height as usize;
-    for gy in 0..6usize {
-        let py = ((gy * 2 + 1) * h_usize) / 12;
-        for gx in 0..10usize {
-            let px = ((gx * 2 + 1) * w_usize) / 20;
-            let idx = (py * w_usize + px) * 4;
+    for gy in 0..16usize {
+        let py = ((6 * h_usize) + (gy * 89 * h_usize) / 15) / 100;
+        for gx in 0..24usize {
+            let px = ((gx * 2 + 1) * w_usize) / 48;
+            let idx = (py.min(h_usize.saturating_sub(1)) * w_usize + px.min(w_usize.saturating_sub(1))) * 4;
             if idx + 2 < bgra.len() {
                 let b = (bgra[idx] >> 4) as u64;
                 let g = (bgra[idx + 1] >> 4) as u64;
@@ -2302,16 +2303,17 @@ pub fn capture_live_frame_json(
         return serde_json::json!({ "ok": false, "error": "RGB buffer failed" });
     };
 
-    // Downscale to 768px wide (quality 64) to cut Gemini Live TPM usage while keeping UI text readable
-    let final_img = if width > 768 {
-        let new_h = ((height as f64) * (768.0 / width as f64)).round().max(1.0) as u32;
-        image::imageops::resize(&img, 768, new_h, image::imageops::FilterType::Triangle)
+    // Crisp 1024px wide JPEG (q68) so small game text, letter blanks, code, and thin drawings stay sharp
+    // while keeping Gemini Live's ~258 tokens/frame cost.
+    let final_img = if width > 1024 {
+        let new_h = ((height as f64) * (1024.0 / width as f64)).round().max(1.0) as u32;
+        image::imageops::resize(&img, 1024, new_h, image::imageops::FilterType::Triangle)
     } else {
         img
     };
 
     let mut out = Cursor::new(Vec::new());
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 64);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 68);
     if let Err(e) = encoder.encode(
         final_img.as_raw(),
         final_img.width(),

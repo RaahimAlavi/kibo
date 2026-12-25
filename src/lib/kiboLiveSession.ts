@@ -6,6 +6,7 @@ import {
   savePersistentUserMemory,
   forgetPersistentUserMemory,
   getUserMemoryPromptBlock,
+  askDeepThinkBrain,
 } from './gemini';
 import {
   recordGeminiLiveSessionStart,
@@ -95,6 +96,8 @@ export interface KiboLiveState {
   mode: KiboLiveMode;
   micMuted: boolean;
   screenEnabled: boolean;
+  watchMode: boolean;
+  watchGoal: string;
   activeModel: string;
   replyText: string;
   replyAnchor: { x: number; y: number } | null;
@@ -495,6 +498,46 @@ function buildLiveToolDeclarations() {
             required: ['keyword'],
           },
         },
+        {
+          name: 'deep_think',
+          description:
+            'Escalate a hard reasoning, creative/obscure/rare answer, tricky visual puzzle, small-text reading, math, strategy, or coding question to Kibo high-intelligence vision+reasoning brain (with a crisp full-resolution screenshot). ALWAYS use this whenever a task needs clever, non-obvious, rare, or deeply accurate thinking instead of generic obvious answers!',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              task: {
+                type: 'STRING',
+                description: 'Exact clear description of what to solve, read, analyze, or generate from the screen',
+              },
+              includeScreen: {
+                type: 'BOOLEAN',
+                description: 'Default true. Attach a crisp full-resolution screenshot of the current screen.',
+              },
+              creativity: {
+                type: 'STRING',
+                enum: ['precise', 'balanced', 'creative'],
+                description: 'Use "creative" for rare/obscure/uncommon/clever answers, "precise" for code/math/exact reading, "balanced" for general puzzles',
+              },
+            },
+            required: ['task'],
+          },
+        },
+        {
+          name: 'set_watch_mode',
+          description:
+            'Turn general autonomous Watch Mode ON or OFF. When ON, Kibo continuously watches screen updates at 1 FPS and automatically reacts/helps with the user goal whenever the screen changes without waiting for the user to keep speaking. Turn OFF when user says "stop watching" or "pause watching".',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              enabled: { type: 'BOOLEAN' },
+              goal: {
+                type: 'STRING',
+                description: 'Short clear description of what to watch for and do whenever the screen updates',
+              },
+            },
+            required: ['enabled'],
+          },
+        },
       ],
     },
   ];
@@ -582,6 +625,9 @@ export class KiboLiveSession {
   private reconnecting = false;
   private reconnectAttempts = 0;
   private lastLiveTotalTokens = 0;
+  private lastWatchNudgeAt = 0;
+  private watchNudgePending = false;
+  private watchNudgeResetTimer: ReturnType<typeof setTimeout> | null = null;
   private boxSeq = 0;
   private onStateChange: ((state: KiboLiveState) => void) | null = null;
   private onCustomizeApp: KiboLiveStartOptions['onCustomizeApp'] | null = null;
@@ -592,6 +638,8 @@ export class KiboLiveSession {
     mode: 'copilot',
     micMuted: false,
     screenEnabled: true,
+    watchMode: false,
+    watchGoal: '',
     activeModel: '',
     replyText: '',
     replyAnchor: null,
@@ -679,7 +727,33 @@ export class KiboLiveSession {
 
   public setScreenEnabled(enabled: boolean) {
     this.forceNextFrame = enabled;
-    this.emit({ screenEnabled: enabled });
+    this.emit({ screenEnabled: enabled, ...(enabled ? {} : { watchMode: false }) });
+  }
+
+  public setWatchMode(enabled: boolean, goal?: string) {
+    const cleanGoal = typeof goal === 'string' && goal.trim() ? goal.trim() : this.state.watchGoal;
+    this.watchNudgePending = false;
+    if (this.watchNudgeResetTimer) {
+      clearTimeout(this.watchNudgeResetTimer);
+      this.watchNudgeResetTimer = null;
+    }
+    this.emit({
+      watchMode: enabled,
+      watchGoal: enabled ? cleanGoal : '',
+      ...(enabled ? { screenEnabled: true } : {}),
+    });
+    this.setActionToast(
+      enabled
+        ? cleanGoal
+          ? `Watching: ${cleanGoal.slice(0, 34)}`
+          : 'Watch Mode on (auto-reacting to screen)'
+        : 'Watch Mode off',
+      2600
+    );
+    if (this.state.active) {
+      this.forceNextFrame = true;
+      this.startScreenLoop();
+    }
   }
 
   public clearBoxes() {
@@ -696,12 +770,14 @@ export class KiboLiveSession {
       return;
     }
     this.controlAborted = true;
+    this.watchNudgePending = false;
     const label =
       reason === 'double_esc'
         ? 'Paused via Double-Esc (Guide only)'
         : 'Control paused (Guide only)';
     this.emit({
       mode: 'guide',
+      watchMode: false,
       status: this.state.active ? 'listening' : 'idle',
       replyText: label,
     });
@@ -761,6 +837,8 @@ export class KiboLiveSession {
       mode: opts.mode,
       micMuted: false,
       screenEnabled: true,
+      watchMode: false,
+      watchGoal: '',
       replyText: '',
       replyAnchor: { ...this.lastCursorPos },
       lastAction: 'Connecting...',
@@ -822,8 +900,10 @@ export class KiboLiveSession {
       `   - Click/type/scroll/drag/shortcut -> click_on_screen (ALWAYS pass visual xNorm & yNorm 0-1000!) / type_on_screen / scroll_screen / drag_mouse / press_shortcut.`,
       `   - Draw in Paint/Figma/whiteboard -> draw_strokes (use preset: "house"|"smiley"|"cat"|"car"|"tree"|"sun"|"flower"|"stickman"|"rocket"|"heart"|"star"|"crown"|"mountain"|"fish"|"robot" with cx/cy inside the white canvas, or pass explicit points/coordinates for custom sketches).`,
       `5. HONESTY RULE: If any tool returns ok: false or success: false, NEVER say you did it! Briefly tell the user it failed and why.`,
-      `6. MEMORY: Use remember_fact when the user asks you to remember a preference, profile, or detail (or states their name), and forget_fact when they ask you to forget something.`,
-      `7. Ask confirmation before sending emails or Discord/Slack messages unless explicitly confirmed.`,
+      `6. DEEP THINK (DUAL-BRAIN): Whenever the user asks for clever, obscure, rare, creative, non-obvious, tricky visual, math, strategy, or coding answers - call deep_think(task, includeScreen: true, creativity) FIRST to consult Kibo's smarter full-resolution reasoning brain, then share or type the smart answer!`,
+      `7. WATCH MODE: If the user asks you to continuously watch the screen and keep reacting/helping/guessing/typing without being prompted each time, call set_watch_mode(enabled: true, goal: "..."). Call set_watch_mode(enabled: false) when they ask you to stop watching.`,
+      `8. MEMORY: Use remember_fact when the user asks you to remember a preference, profile, or detail (or states their name), and forget_fact when they ask you to forget something.`,
+      `9. Ask confirmation before sending emails or Discord/Slack messages unless explicitly confirmed.`,
       memoryBlock ? memoryBlock.trim() : '',
     ]
       .filter(Boolean)
@@ -1103,6 +1183,49 @@ export class KiboLiveSession {
               })
             );
             this.emit({ framesSent: this.state.framesSent + 1 });
+
+            // Autonomous Watch Mode: when enabled and the screen genuinely changed (dense 384-pt diff),
+            // nudge Gemini concisely to react to the user's active goal without requiring voice prompts!
+            if (this.state.watchMode && !force) {
+              const now = performance.now();
+              const canNudge =
+                !this.watchNudgePending &&
+                this.state.status === 'listening' &&
+                now - this.userJustSpokeAt > 2200 &&
+                now - this.lastWatchNudgeAt > 2800;
+              if (canNudge && this.ws && this.ws.readyState === WebSocket.OPEN) {
+                this.watchNudgePending = true;
+                this.lastWatchNudgeAt = now;
+                if (this.watchNudgeResetTimer) clearTimeout(this.watchNudgeResetTimer);
+                this.watchNudgeResetTimer = setTimeout(() => {
+                  this.watchNudgePending = false;
+                }, 10_000);
+                const goalLine = this.state.watchGoal
+                  ? `Active goal: "${this.state.watchGoal}".`
+                  : 'Watch what changed on screen and help concisely if useful.';
+                try {
+                  this.ws.send(
+                    JSON.stringify({
+                      clientContent: {
+                        turns: [
+                          {
+                            role: 'user',
+                            parts: [
+                              {
+                                text: `[WATCH UPDATE] The screen just changed. ${goalLine} Use deep_think if clever/rare/sharp visual reasoning helps, and execute actions right away if the goal asks for typing/clicking. Keep replies short.`,
+                              },
+                            ],
+                          },
+                        ],
+                        turnComplete: true,
+                      },
+                    })
+                  );
+                } catch (_) {
+                  this.watchNudgePending = false;
+                }
+              }
+            }
           }
         }
       } catch (_) {
@@ -1112,7 +1235,7 @@ export class KiboLiveSession {
     };
 
     tick();
-    this.screenTimer = setInterval(tick, 1600);
+    this.screenTimer = setInterval(tick, this.state.watchMode ? 1000 : 1500);
   }
 
   private async handleServerMessage(msg: any) {
@@ -1126,6 +1249,7 @@ export class KiboLiveSession {
 
     if (msg?.serverContent?.interrupted) {
       this.turnReplyStarted = false;
+      this.watchNudgePending = false;
       this.emit({ status: 'listening' });
     }
 
@@ -1163,6 +1287,7 @@ export class KiboLiveSession {
 
     if (msg?.serverContent?.turnComplete) {
       this.turnReplyStarted = false;
+      this.watchNudgePending = false;
       this.emit({ status: 'listening' });
       if (this.state.replyText) {
         this.scheduleReplyClear();
@@ -1344,6 +1469,59 @@ export class KiboLiveSession {
         2400
       );
       return { ok: true, removed: res.removed, remaining: res.remaining };
+    }
+
+    if (name === 'deep_think') {
+      const task = String(args.task || '').trim();
+      if (!task) return { ok: false, error: 'Missing task for deep_think.' };
+      const includeScreen = args.includeScreen !== false;
+      const creativity: 'precise' | 'balanced' | 'creative' =
+        args.creativity === 'creative' || args.creativity === 'precise' ? args.creativity : 'balanced';
+
+      this.setActionToast('Thinking deeply...', 8000);
+      let screenshotDataUrl: string | undefined;
+      if (includeScreen && api?.captureScreen) {
+        try {
+          const shot = await api.captureScreen();
+          if (shot?.success && typeof shot.image === 'string') {
+            screenshotDataUrl = shot.image;
+          }
+        } catch (_) {}
+      }
+
+      const res = await askDeepThinkBrain({
+        apiKey: this.apiKey,
+        task,
+        screenshotDataUrl,
+        creativity,
+      });
+
+      if (res.ok && res.answer) {
+        this.setActionToast('', 0);
+        return {
+          ok: true,
+          answer: res.answer,
+          modelUsed: res.modelUsed,
+          instruction: 'Use this sharp answer directly (say it concisely or type it if the user asked you to type).',
+        };
+      }
+      this.setActionToast('', 0);
+      return {
+        ok: false,
+        error: res.error || 'Deep think brain unavailable',
+        instruction: 'Fallback to your own best non-obvious answer.',
+      };
+    }
+
+    if (name === 'set_watch_mode') {
+      const enabled = args.enabled === true;
+      const goal = typeof args.goal === 'string' ? args.goal.trim() : '';
+      this.setWatchMode(enabled, goal || undefined);
+      return {
+        ok: true,
+        watchMode: enabled,
+        goal: enabled ? goal || this.state.watchGoal : '',
+      };
     }
 
     if (name === 'customize_kibo') {
@@ -2242,6 +2420,11 @@ export class KiboLiveSession {
       clearTimeout(this.actionBadgeTimer);
       this.actionBadgeTimer = null;
     }
+    if (this.watchNudgeResetTimer) {
+      clearTimeout(this.watchNudgeResetTimer);
+      this.watchNudgeResetTimer = null;
+    }
+    this.watchNudgePending = false;
     if (this.micProcessor) {
       try {
         this.micProcessor.disconnect();
@@ -2275,7 +2458,10 @@ export class KiboLiveSession {
     this.emit({
       active: false,
       status: 'idle',
+      watchMode: false,
+      watchGoal: '',
       replyText: '',
+      replyAnchor: null,
       boxes: [],
       lastAction: '',
     });
