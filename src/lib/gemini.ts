@@ -864,6 +864,7 @@ export async function askDeepThinkBrain(opts: {
   apiKey: string;
   task: string;
   screenshotDataUrl?: string;
+  screenText?: string;
   creativity?: 'precise' | 'balanced' | 'creative';
 }): Promise<{ ok: boolean; answer: string; modelUsed?: string; error?: string }> {
   const cleanKey = String(opts.apiKey || '').trim();
@@ -873,14 +874,15 @@ export async function askDeepThinkBrain(opts: {
   }
 
   const creativity = opts.creativity || 'balanced';
-  const temperature = creativity === 'creative' ? 1.0 : creativity === 'precise' ? 0.25 : 0.65;
+  const temperature = creativity === 'creative' ? 0.78 : creativity === 'precise' ? 0.25 : 0.55;
 
   const sysPrompt = [
     'You are Kibo Deep Think, a sharp high-intelligence reasoning engine assisting Kibo Live on Windows.',
     'RULES:',
-    '1. Think past obvious, generic, textbook top-10 answers. When asked for rare, obscure, clever, creative, or hard-to-guess valid answers, pick genuinely specific, lesser-known, 100% valid ones.',
-    '2. When a screenshot is attached, read EVERY visible clue closely (small text, letter counts/blanks, partial drawings, code errors, numbers, UI context).',
-    '3. Return a crisp, directly usable final answer (no meta-commentary, no filler, no chain-of-thought narration).',
+    '1. Think past obvious, generic top-10 textbook answers. When asked for rare, obscure, clever, or uncommon valid answers, pick genuinely specific, lesser-known ones.',
+    '2. ACCURACY HARD RULE: NEVER invent fake words, fake suffixes (e.g. never tack "-ism" onto a word that does not exist in real dictionaries), or nonexistent facts. Every single answer MUST be 100% real, verifiable, and strictly satisfy every constraint shown on screen.',
+    '3. When a screenshot or OCR text is attached, read EVERY visible clue closely (exact prompt, letter blanks, drawings, code errors, numbers, UI context). Trust visible ground-truth OCR text over blurry guesses.',
+    '4. Return a crisp, directly usable final answer (no meta-commentary, no filler, no chain-of-thought narration).',
   ].join('\n');
 
   const userParts: any[] = [];
@@ -894,7 +896,12 @@ export async function askDeepThinkBrain(opts: {
       },
     });
   }
-  userParts.push({ text: cleanTask });
+  const ocrSnippet = String(opts.screenText || '').trim();
+  userParts.push({
+    text: ocrSnippet
+      ? `${cleanTask}\n\n[Ground-truth on-device screen text]:\n${ocrSnippet.slice(0, 900)}`
+      : cleanTask,
+  });
 
   const activeModels = DEEP_THINK_MODELS.filter((m) => !isModelCoolingDown(m));
   const pool = activeModels.length > 0 ? activeModels : DEEP_THINK_MODELS;

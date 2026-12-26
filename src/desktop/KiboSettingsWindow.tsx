@@ -16,7 +16,10 @@ import {
   setGeminiPlanTier,
   resetLocalModelUsage,
   formatCompactNum,
+  getPreferredLiveModel,
+  setPreferredLiveModel,
   GeminiPlanTier,
+  LiveModelPreference,
   UsageDashboardSnapshot,
 } from '../lib/modelUsageTracker';
 
@@ -216,6 +219,7 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
 
   // Model Usage & Live Quota states
   const [usageSnap, setUsageSnap] = useState<UsageDashboardSnapshot>(() => getUsageDashboardSnapshot());
+  const [liveModelPref, setLiveModelPref] = useState<LiveModelPreference>(() => getPreferredLiveModel());
   const [elevenUsage, setElevenUsage] = useState<{
     loading: boolean;
     configured?: boolean;
@@ -1849,6 +1853,30 @@ export const KiboSettingsWindow: React.FC<{ initialSection?: string }> = ({
               <div>
                 <div style={groupLabelStyle}>Kibo Live Mode</div>
                 <div style={cardStyle}>
+                  <div style={rowStyle}>
+                    <div>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>Preferred Live Model</div>
+                      <div style={{ fontSize: 11.5, color: '#8E8E93' }}>
+                        2.5 Native Audio has 1M TPM on Free Tier; 4 Live / 3.8 Live have sharper vision (65K TPM on Free Tier, auto-falls back)
+                      </div>
+                    </div>
+                    <KiboDropdown
+                      value={liveModelPref}
+                      width={210}
+                      options={[
+                        { value: 'auto', label: 'Auto (2.5 Native Audio)' },
+                        { value: 'gemini-4-live', label: 'Gemini 4 Live (Smarter)' },
+                        { value: 'gemini-3.8-live', label: 'Gemini 3.8 Live' },
+                        { value: 'gemini-2.5-flash-native-audio-latest', label: 'Gemini 2.5 Native Audio' },
+                      ]}
+                      onChange={(val) => {
+                        const next = val as LiveModelPreference;
+                        setLiveModelPref(next);
+                        setPreferredLiveModel(next);
+                        api?.saveStoredSettings?.({ kibo_live_preferred_model: next });
+                      }}
+                    />
+                  </div>
                   {liveRows.map((row, idx) => renderModelRow(row, idx === liveRows.length - 1))}
                 </div>
               </div>

@@ -101,6 +101,34 @@ interface StoredUsageState {
 
 const STORAGE_KEY = 'kibo_model_usage_v1';
 const TIER_KEY = 'kibo_gemini_tier';
+const LIVE_MODEL_PREF_KEY = 'kibo_live_preferred_model';
+
+export type LiveModelPreference =
+  | 'auto'
+  | 'gemini-2.5-flash-native-audio-latest'
+  | 'gemini-4-live'
+  | 'gemini-3.8-live';
+
+export function getPreferredLiveModel(): LiveModelPreference {
+  try {
+    const v = localStorage.getItem(LIVE_MODEL_PREF_KEY);
+    if (
+      v === 'auto' ||
+      v === 'gemini-2.5-flash-native-audio-latest' ||
+      v === 'gemini-4-live' ||
+      v === 'gemini-3.8-live'
+    ) {
+      return v;
+    }
+  } catch (_) {}
+  return 'auto';
+}
+
+export function setPreferredLiveModel(pref: LiveModelPreference) {
+  try {
+    localStorage.setItem(LIVE_MODEL_PREF_KEY, pref);
+  } catch (_) {}
+}
 
 export function getPacificDayKey(now = new Date()): string {
   try {

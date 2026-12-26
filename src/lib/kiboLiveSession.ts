@@ -12,6 +12,7 @@ import {
   recordGeminiLiveSessionStart,
   recordGeminiLiveTokens,
   recordGeminiRateLimit,
+  getPreferredLiveModel,
 } from './modelUsageTracker';
 
 export type KiboLiveMode = 'guide' | 'copilot';
@@ -306,15 +307,20 @@ function buildLiveToolDeclarations() {
         },
         {
           name: 'type_on_screen',
-          description: 'Type text into an input field in Co-Pilot mode.',
+          description:
+            'Type text into an input field in Co-Pilot mode. By default clearFirst=true selects and clears existing text before typing so old search queries are replaced cleanly (set clearFirst=false ONLY if user asks to append). Omit target/xNorm/yNorm if the cursor is already blinking inside the input box; if passing xNorm/yNorm, aim strictly INSIDE the text input box (never on the Submit/Write button beside it!).',
           parameters: {
             type: 'OBJECT',
             properties: {
               text: { type: 'STRING' },
-              target: { type: 'STRING' },
+              target: { type: 'STRING', description: 'Optional label/placeholder of the input box' },
               pressEnter: { type: 'BOOLEAN' },
-              xNorm: { type: 'NUMBER' },
-              yNorm: { type: 'NUMBER' },
+              clearFirst: {
+                type: 'BOOLEAN',
+                description: 'Default true (Ctrl+A + Backspace before pasting). Set false only to append.',
+              },
+              xNorm: { type: 'NUMBER', description: 'Visual X (0-1000) strictly inside the text input field' },
+              yNorm: { type: 'NUMBER', description: 'Visual Y (0-1000) strictly inside the text input field' },
             },
             required: ['text'],
           },
@@ -627,6 +633,8 @@ export class KiboLiveSession {
   private lastLiveTotalTokens = 0;
   private lastWatchNudgeAt = 0;
   private watchNudgePending = false;
+  private watchNudgeHash: string | null = null;
+  private dropStaleWatchTurn = false;
   private watchNudgeResetTimer: ReturnType<typeof setTimeout> | null = null;
   private boxSeq = 0;
   private onStateChange: ((state: KiboLiveState) => void) | null = null;
@@ -893,25 +901,31 @@ export class KiboLiveSession {
       `2. NEVER call pin_screen_note for normal replies or action confirmations. ONLY call pin_screen_note when the user explicitly asks to write/display text on screen, make a big banner/note in empty space, or point at a button. There are NO tiny size limits - pass large fontSizePx (e.g. 48, 84, 140) and widthPx (e.g. 600, 1000) or updateLatest: true when asked to make a screen box bigger or huge!`,
       `3. If the user asks to customize Kibo or the Live reply box (e.g. "make the text box larger/huge/smaller", "make the font bigger", "spawn near cursor and detach", "dock under notch", "move it to the bottom / top right / follow cursor", "keep replies visible longer", "switch to floating notch", "switch to guide mode"), call customize_kibo immediately!`,
       `4. In Co-Pilot mode, execute PC actions right away:`,
-      `   - Open app or URL -> ALWAYS call open_app_or_url(target) whenever the user says "open <app>" or "launch <app>" - NEVER just reply "it's already open" because of a taskbar icon or older screen frame! open_app_or_url automatically restores minimized windows or launches the app fresh.`,
+      `   - Open app or URL -> ALWAYS call open_app_or_url(target) whenever the user says "open <app>" or "open <website>.com/.io" - NEVER type a website URL into a Google search bar or say "it's already open"! open_app_or_url opens URLs directly and restores minimized apps.`,
       `   - Close app/window -> close_app(appName) (NEVER Alt+F4). Pass "active" to close the front window, or the app name like "chrome", "notepad", "discord", "paint".`,
       `   - Minimize / maximize / restore window -> ALWAYS use manage_window(action, appName) (NEVER click tiny titlebar icons or press Win+Down!). Use action="minimize_all" for "minimize everything" / "show desktop".`,
       `   - Switch open window -> switch_window(appName).`,
-      `   - Click/type/scroll/drag/shortcut -> click_on_screen (ALWAYS pass visual xNorm & yNorm 0-1000!) / type_on_screen / scroll_screen / drag_mouse / press_shortcut.`,
+      `   - Click/type/scroll/drag/shortcut -> click_on_screen (ALWAYS pass visual xNorm & yNorm 0-1000!) / type_on_screen (clears existing text automatically; omit coords if input is already focused, or aim strictly INSIDE the text box, never on the button beside it!) / scroll_screen / drag_mouse / press_shortcut.`,
       `   - Draw in Paint/Figma/whiteboard -> draw_strokes (use preset: "house"|"smiley"|"cat"|"car"|"tree"|"sun"|"flower"|"stickman"|"rocket"|"heart"|"star"|"crown"|"mountain"|"fish"|"robot" with cx/cy inside the white canvas, or pass explicit points/coordinates for custom sketches).`,
-      `5. HONESTY RULE: If any tool returns ok: false or success: false, NEVER say you did it! Briefly tell the user it failed and why.`,
-      `6. DEEP THINK (DUAL-BRAIN): Whenever the user asks for clever, obscure, rare, creative, non-obvious, tricky visual, math, strategy, or coding answers - call deep_think(task, includeScreen: true, creativity) FIRST to consult Kibo's smarter full-resolution reasoning brain, then share or type the smart answer!`,
+      `5. HONESTY & ACCURACY RULE: If any tool returns ok: false or success: false, NEVER say you did it. Trust any [SCREEN CONTEXT] ground-truth OCR text over fuzzy guesses from older frames!`,
+      `6. DEEP THINK (DUAL-BRAIN): Whenever the user asks for clever, obscure, rare, creative, non-obvious, tricky visual, math, strategy, or coding answers - call deep_think(task, includeScreen: true, creativity) FIRST to consult Kibo's smarter full-resolution reasoning brain, then share or type the smart real answer!`,
       `7. WATCH MODE: If the user asks you to continuously watch the screen and keep reacting/helping/guessing/typing without being prompted each time, call set_watch_mode(enabled: true, goal: "..."). Call set_watch_mode(enabled: false) when they ask you to stop watching.`,
-      `8. MEMORY: Use remember_fact when the user asks you to remember a preference, profile, or detail (or states their name), and forget_fact when they ask you to forget something.`,
+      `8. LEARNED USER RULES & MEMORY: Follow every preference/habit saved in PERSISTENT USER MEMORY strictly as a permanent rule across sessions! Use remember_fact whenever the user teaches you a rule, preference, profile, or detail (or states their name), and forget_fact when they ask you to forget something.`,
       `9. Ask confirmation before sending emails or Discord/Slack messages unless explicitly confirmed.`,
       memoryBlock ? memoryBlock.trim() : '',
     ]
       .filter(Boolean)
       .join('\n');
 
+    const pref = getPreferredLiveModel();
+    const prefFull = pref !== 'auto' ? `models/${pref}` : null;
+    const baseOrder =
+      prefFull && LIVE_MODELS.includes(prefFull)
+        ? [prefFull, ...LIVE_MODELS.filter((m) => m !== prefFull)]
+        : LIVE_MODELS;
     const candidateModels = skipModel
-      ? [...LIVE_MODELS.filter((m) => m !== skipModel), skipModel]
-      : LIVE_MODELS;
+      ? [...baseOrder.filter((m) => m !== skipModel), skipModel]
+      : baseOrder;
 
     for (const model of candidateModels) {
       const ok = await new Promise<boolean>((resolve) => {
@@ -1184,8 +1198,14 @@ export class KiboLiveSession {
             );
             this.emit({ framesSent: this.state.framesSent + 1 });
 
+            // Stale-reply guard: if a new screen update arrives before a pending Watch reply starts,
+            // mark that outdated Watch reply to be skipped so stale guesses never appear on a new round!
+            if (this.watchNudgePending && this.watchNudgeHash && frame.hash && frame.hash !== this.watchNudgeHash && !this.turnReplyStarted) {
+              this.dropStaleWatchTurn = true;
+            }
+
             // Autonomous Watch Mode: when enabled and the screen genuinely changed (dense 384-pt diff),
-            // nudge Gemini concisely to react to the user's active goal without requiring voice prompts!
+            // ground Gemini with real on-device OCR + active URL so it never hallucinates screen text!
             if (this.state.watchMode && !force) {
               const now = performance.now();
               const canNudge =
@@ -1195,34 +1215,42 @@ export class KiboLiveSession {
                 now - this.lastWatchNudgeAt > 2800;
               if (canNudge && this.ws && this.ws.readyState === WebSocket.OPEN) {
                 this.watchNudgePending = true;
+                this.dropStaleWatchTurn = false;
+                this.watchNudgeHash = frame.hash ? String(frame.hash) : null;
                 this.lastWatchNudgeAt = now;
                 if (this.watchNudgeResetTimer) clearTimeout(this.watchNudgeResetTimer);
                 this.watchNudgeResetTimer = setTimeout(() => {
                   this.watchNudgePending = false;
                 }, 10_000);
-                const goalLine = this.state.watchGoal
-                  ? `Active goal: "${this.state.watchGoal}".`
-                  : 'Watch what changed on screen and help concisely if useful.';
-                try {
-                  this.ws.send(
-                    JSON.stringify({
-                      clientContent: {
-                        turns: [
-                          {
-                            role: 'user',
-                            parts: [
-                              {
-                                text: `[WATCH UPDATE] The screen just changed. ${goalLine} Use deep_think if clever/rare/sharp visual reasoning helps, and execute actions right away if the goal asks for typing/clicking. Keep replies short.`,
-                              },
-                            ],
-                          },
-                        ],
-                        turnComplete: true,
-                      },
-                    })
-                  );
-                } catch (_) {
+                const groundTruth = await this.readGroundTruthScreenContext();
+                if (!this.state.active || !this.state.watchMode || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
                   this.watchNudgePending = false;
+                } else {
+                  const goalLine = this.state.watchGoal
+                    ? `Active goal: "${this.state.watchGoal}".`
+                    : 'Watch what changed on screen and help concisely if useful.';
+                  const ctxLine = groundTruth ? `\n[SCREEN CONTEXT] ${groundTruth}` : '';
+                  try {
+                    this.ws.send(
+                      JSON.stringify({
+                        clientContent: {
+                          turns: [
+                            {
+                              role: 'user',
+                              parts: [
+                                {
+                                  text: `[WATCH UPDATE] Screen updated. ${goalLine}${ctxLine}\nTrust the exact [SCREEN CONTEXT] text above (never hallucinate older rounds). Use deep_think if clever/rare/sharp reasoning helps, and execute actions right away if the goal involves typing/clicking. Keep replies short.`,
+                                },
+                              ],
+                            },
+                          ],
+                          turnComplete: true,
+                        },
+                      })
+                    );
+                  } catch (_) {
+                    this.watchNudgePending = false;
+                  }
                 }
               }
             }
@@ -1250,6 +1278,7 @@ export class KiboLiveSession {
     if (msg?.serverContent?.interrupted) {
       this.turnReplyStarted = false;
       this.watchNudgePending = false;
+      this.dropStaleWatchTurn = false;
       this.emit({ status: 'listening' });
     }
 
@@ -1257,7 +1286,7 @@ export class KiboLiveSession {
     // On Gemini 2.5 Native Audio models, modelTurn.parts[].text contains internal chain-of-thought
     // reasoning ("**Crafting a friendly reply** I realize I'm in silent mode..."), so we NEVER read it.
     const rawOut = msg?.serverContent?.outputTranscription?.text;
-    if (typeof rawOut === 'string' && rawOut.length > 0) {
+    if (!this.dropStaleWatchTurn && typeof rawOut === 'string' && rawOut.length > 0) {
       const cleaned = rawOut.replace(/<noise>|<ctrl\d+>/gi, '');
       if (cleaned.length > 0) {
         if (this.replyClearTimer) {
@@ -1288,6 +1317,7 @@ export class KiboLiveSession {
     if (msg?.serverContent?.turnComplete) {
       this.turnReplyStarted = false;
       this.watchNudgePending = false;
+      this.dropStaleWatchTurn = false;
       this.emit({ status: 'listening' });
       if (this.state.replyText) {
         this.scheduleReplyClear();
@@ -1334,6 +1364,23 @@ export class KiboLiveSession {
         });
       }, ephemeralMs);
     }
+  }
+
+  private async readGroundTruthScreenContext(): Promise<string> {
+    const api = (window as any).kiboAPI;
+    const parts: string[] = [];
+    try {
+      const [ctx, scan] = await Promise.all([
+        api?.getActivePageContext?.().catch(() => null),
+        api?.scanUIElements?.().catch(() => null),
+      ]);
+      if (ctx?.appName) parts.push(`App: ${ctx.appName}`);
+      if (ctx?.windowTitle) parts.push(`Window: ${String(ctx.windowTitle).slice(0, 80)}`);
+      if (ctx?.browserUrl) parts.push(`URL: ${String(ctx.browserUrl).slice(0, 100)}`);
+      const ocrText = String(scan?.screen_text || scan?.screenText || '').replace(/\s+/g, ' ').trim();
+      if (ocrText) parts.push(`Visible OCR Text: "${ocrText.slice(0, 560)}"`);
+    } catch (_) {}
+    return parts.join(' | ');
   }
 
   private async captureAndSendFrameNow() {
@@ -1480,12 +1527,17 @@ export class KiboLiveSession {
 
       this.setActionToast('Thinking deeply...', 8000);
       let screenshotDataUrl: string | undefined;
-      if (includeScreen && api?.captureScreen) {
+      let screenText: string | undefined;
+      if (includeScreen) {
         try {
-          const shot = await api.captureScreen();
+          const [shot, gt] = await Promise.all([
+            api?.captureScreen?.().catch(() => null),
+            this.readGroundTruthScreenContext().catch(() => ''),
+          ]);
           if (shot?.success && typeof shot.image === 'string') {
             screenshotDataUrl = shot.image;
           }
+          if (gt) screenText = gt;
         } catch (_) {}
       }
 
@@ -1493,6 +1545,7 @@ export class KiboLiveSession {
         apiKey: this.apiKey,
         task,
         screenshotDataUrl,
+        screenText,
         creativity,
       });
 
@@ -1956,12 +2009,16 @@ export class KiboLiveSession {
           );
         }
       }
+      // Default clearFirst=true (Ctrl+A + Backspace before pasting) so existing search/input text is cleanly replaced
+      // unless Gemini explicitly sets clearFirst: false (append mode).
+      const clearFirst = args.clearFirst !== false;
       const res = await api?.executeUIAction?.({
         action: x !== undefined ? 'type' : 'type_direct',
         x,
         y,
         text,
         pressEnter: Boolean(args.pressEnter),
+        clearFirst,
         respectMouseOverride: true,
       });
       if (res?.aborted) {
@@ -1969,7 +2026,7 @@ export class KiboLiveSession {
         return res;
       }
       this.setActionToast(`Typed "${text.slice(0, 22)}"`, 2200);
-      return { ok: true };
+      return { ok: true, clearedFirst: clearFirst };
     }
 
     if (name === 'scroll_screen') {

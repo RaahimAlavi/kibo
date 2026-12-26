@@ -871,6 +871,7 @@ fn execute_ui_action(
     y: Option<i32>,
     text: Option<String>,
     press_enter: Option<bool>,
+    clear_first: Option<bool>,
     delta: Option<i32>,
     keys: Option<String>,
     respect_mouse_override: Option<bool>,
@@ -974,7 +975,13 @@ fn execute_ui_action(
                 let (px, py) = to_phys(cx, cy);
                 win32::mouse_click(px, py, false, false);
                 record_cursor(px, py);
-                telemetry::sleep_ms(90);
+                telemetry::sleep_ms(95);
+            }
+            if clear_first.unwrap_or(false) {
+                let _ = win32::press_shortcut("ctrl+a");
+                telemetry::sleep_ms(35);
+                let _ = win32::press_shortcut("backspace");
+                telemetry::sleep_ms(35);
             }
             if let Some(t) = text {
                 if telemetry::write_clipboard_text(&t) {
