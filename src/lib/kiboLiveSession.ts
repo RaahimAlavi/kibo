@@ -308,21 +308,21 @@ function buildLiveToolDeclarations() {
         {
           name: 'type_on_screen',
           description:
-            'Type text into an input field in Co-Pilot mode. By default clearFirst=true selects and clears existing text before typing so old search queries are replaced cleanly (set clearFirst=false ONLY if user asks to append). Omit target/xNorm/yNorm if the cursor is already blinking inside the input box; if passing xNorm/yNorm, aim strictly INSIDE the text input box (never on the Submit/Write button beside it!).',
+            'Click strictly inside a text input field and type text in Co-Pilot mode. ALWAYS pass visual xNorm and yNorm (0-1000) pointing strictly INSIDE the text box itself (never omit coords just because the mouse pointer is hovering nearby, and never aim at the Submit/Search/Write button beside it!). By default clearFirst=true clears existing text before pasting (set clearFirst=false only to append).',
           parameters: {
             type: 'OBJECT',
             properties: {
               text: { type: 'STRING' },
-              target: { type: 'STRING', description: 'Optional label/placeholder of the input box' },
+              target: { type: 'STRING', description: 'Optional label/placeholder of the input field' },
               pressEnter: { type: 'BOOLEAN' },
               clearFirst: {
                 type: 'BOOLEAN',
-                description: 'Default true (Ctrl+A + Backspace before pasting). Set false only to append.',
+                description: 'Default true (Ctrl+A + Backspace inside the input before pasting). Set false only to append.',
               },
-              xNorm: { type: 'NUMBER', description: 'Visual X (0-1000) strictly inside the text input field' },
-              yNorm: { type: 'NUMBER', description: 'Visual Y (0-1000) strictly inside the text input field' },
+              xNorm: { type: 'NUMBER', description: 'REQUIRED: Visual X (0-1000) strictly inside the text input field' },
+              yNorm: { type: 'NUMBER', description: 'REQUIRED: Visual Y (0-1000) strictly inside the text input field' },
             },
-            required: ['text'],
+            required: ['text', 'xNorm', 'yNorm'],
           },
         },
         {
@@ -562,7 +562,8 @@ interface UIElementLite {
 function matchLocalElement(
   target: string,
   elements: UIElementLite[],
-  hintPos?: { x: number; y: number } | null
+  hintPos?: { x: number; y: number } | null,
+  preferInput = false
 ): UIElementLite | null {
   const q = String(target || '')
     .toLowerCase()
@@ -587,7 +588,10 @@ function matchLocalElement(
 
     if (el.source === 'uia') score += 8;
     const role = String(el.role || '').toLowerCase();
-    if (['button', 'edit', 'hyperlink', 'tab', 'menuitem', 'listitem'].includes(role)) {
+    if (preferInput) {
+      if (['edit', 'combobox', 'document'].includes(role)) score += 28;
+      else if (['button', 'hyperlink', 'tab', 'menuitem'].includes(role)) score -= 45;
+    } else if (['button', 'edit', 'hyperlink', 'tab', 'menuitem', 'listitem'].includes(role)) {
       score += 6;
     }
 
@@ -905,7 +909,7 @@ export class KiboLiveSession {
       `   - Close app/window -> close_app(appName) (NEVER Alt+F4). Pass "active" to close the front window, or the app name like "chrome", "notepad", "discord", "paint".`,
       `   - Minimize / maximize / restore window -> ALWAYS use manage_window(action, appName) (NEVER click tiny titlebar icons or press Win+Down!). Use action="minimize_all" for "minimize everything" / "show desktop".`,
       `   - Switch open window -> switch_window(appName).`,
-      `   - Click/type/scroll/drag/shortcut -> click_on_screen (ALWAYS pass visual xNorm & yNorm 0-1000!) / type_on_screen (clears existing text automatically; omit coords if input is already focused, or aim strictly INSIDE the text box, never on the button beside it!) / scroll_screen / drag_mouse / press_shortcut.`,
+      `   - Click/type/scroll/drag/shortcut -> click_on_screen (ALWAYS pass visual xNorm & yNorm 0-1000!) / type_on_screen (ALWAYS pass xNorm & yNorm strictly INSIDE the text input box so it clicks & focuses the box before clearing/pasting - never assume an input is already focused just because the mouse pointer is nearby!) / scroll_screen / drag_mouse / press_shortcut.`,
       `   - Draw in Paint/Figma/whiteboard -> draw_strokes (use preset: "house"|"smiley"|"cat"|"car"|"tree"|"sun"|"flower"|"stickman"|"rocket"|"heart"|"star"|"crown"|"mountain"|"fish"|"robot" with cx/cy inside the white canvas, or pass explicit points/coordinates for custom sketches).`,
       `5. HONESTY & ACCURACY RULE: If any tool returns ok: false or success: false, NEVER say you did it. Trust any [SCREEN CONTEXT] ground-truth OCR text over fuzzy guesses from older frames!`,
       `6. DEEP THINK (DUAL-BRAIN): Whenever the user asks for clever, obscure, rare, creative, non-obvious, tricky visual, math, strategy, or coding answers - call deep_think(task, includeScreen: true, creativity) FIRST to consult Kibo's smarter full-resolution reasoning brain, then share or type the smart real answer!`,
@@ -1419,7 +1423,8 @@ export class KiboLiveSession {
   private async resolveTargetBox(
     target: string,
     xNorm?: number,
-    yNorm?: number
+    yNorm?: number,
+    preferInput = false
   ): Promise<{ x: number; y: number; w: number; h: number; label: string } | null> {
     const api = (window as any).kiboAPI;
     const sw = this.lastScreenSize.w || window.screen.width || 1920;
@@ -1446,7 +1451,7 @@ export class KiboLiveSession {
       try {
         const scan = await api.scanUIElements();
         const elements: UIElementLite[] = scan?.elements || [];
-        const matched = matchLocalElement(target, elements, hintPos);
+        const matched = matchLocalElement(target, elements, hintPos, preferInput);
         if (matched) {
           return {
             x: matched.x,
@@ -1998,7 +2003,7 @@ export class KiboLiveSession {
       let x: number | undefined;
       let y: number | undefined;
       if (args.target || typeof args.xNorm === 'number') {
-        const box = await this.resolveTargetBox(String(args.target || ''), args.xNorm, args.yNorm);
+        const box = await this.resolveTargetBox(String(args.target || ''), args.xNorm, args.yNorm, true);
         if (box) {
           x = box.x;
           y = box.y;
@@ -2009,9 +2014,8 @@ export class KiboLiveSession {
           );
         }
       }
-      // Default clearFirst=true (Ctrl+A + Backspace before pasting) so existing search/input text is cleanly replaced
-      // unless Gemini explicitly sets clearFirst: false (append mode).
-      const clearFirst = args.clearFirst !== false;
+      // Only run Ctrl+A + Backspace when we actually clicked/focused a target input box (never blindly on a webpage!)
+      const clearFirst = x !== undefined && args.clearFirst !== false;
       const res = await api?.executeUIAction?.({
         action: x !== undefined ? 'type' : 'type_direct',
         x,

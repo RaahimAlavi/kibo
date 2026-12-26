@@ -975,13 +975,14 @@ fn execute_ui_action(
                 let (px, py) = to_phys(cx, cy);
                 win32::mouse_click(px, py, false, false);
                 record_cursor(px, py);
-                telemetry::sleep_ms(95);
-            }
-            if clear_first.unwrap_or(false) {
-                let _ = win32::press_shortcut("ctrl+a");
-                telemetry::sleep_ms(35);
-                let _ = win32::press_shortcut("backspace");
-                telemetry::sleep_ms(35);
+                // Give Chromium/Electron inputs enough time to focus when activating an unfocused window
+                telemetry::sleep_ms(140);
+                if clear_first.unwrap_or(false) {
+                    let _ = win32::press_shortcut("ctrl+a");
+                    telemetry::sleep_ms(45);
+                    let _ = win32::press_shortcut("backspace");
+                    telemetry::sleep_ms(45);
+                }
             }
             if let Some(t) = text {
                 if telemetry::write_clipboard_text(&t) {
