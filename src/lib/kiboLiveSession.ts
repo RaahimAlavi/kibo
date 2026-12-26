@@ -707,7 +707,7 @@ export class KiboLiveSession {
 
   public setMode(mode: KiboLiveMode) {
     this.controlAborted = false;
-    this.setActionToast(mode === 'copilot' ? 'Co-Pilot active' : 'Guide only', 2400);
+    this.setActionToast(mode === 'copilot' ? 'PC Control on' : 'View Only mode', 2400);
     this.emit({ mode });
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(
@@ -757,9 +757,9 @@ export class KiboLiveSession {
     this.setActionToast(
       enabled
         ? cleanGoal
-          ? `Watching: ${cleanGoal.slice(0, 34)}`
-          : 'Watch Mode on (auto-reacting to screen)'
-        : 'Watch Mode off',
+          ? `Auto-React: ${cleanGoal.slice(0, 32)}`
+          : 'Auto-React on'
+        : 'Auto-React off',
       2600
     );
     if (this.state.active) {
@@ -785,8 +785,8 @@ export class KiboLiveSession {
     this.watchNudgePending = false;
     const label =
       reason === 'double_esc'
-        ? 'Paused via Double-Esc (Guide only)'
-        : 'Control paused (Guide only)';
+        ? 'Paused via Double-Esc (View Only)'
+        : 'PC Control paused (View Only)';
     this.emit({
       mode: 'guide',
       watchMode: false,

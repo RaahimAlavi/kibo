@@ -2725,8 +2725,10 @@ export const KiboApp: React.FC<KiboAppProps> = ({
   // =========================================================================
   const [userName, setUserName] = useState<string>(() => localStorage.getItem('kibo_user_name') || '');
 
-  // Real-time Live Mode state (zero-lag notch-anchored reply card + voice-customizable UI + Co-Pilot)
+  // Real-time Live Mode state (zero-lag cursor-detach reply card + voice-customizable UI + PC Control)
   const [liveState, setLiveState] = useState<KiboLiveState>(() => kiboLiveSession.getState());
+  const [liveHoverHint, setLiveHoverHint] = useState<string | null>(null);
+  const [showLiveFirstTip, setShowLiveFirstTip] = useState<boolean>(false);
   const liveActiveRef = useRef<boolean>(false);
   const liveCursorCoordRef = useRef<{ x: number; y: number }>({ x: 960, y: 420 });
   const liveCursorBoxRef = useRef<HTMLDivElement | null>(null);
@@ -2734,7 +2736,24 @@ export const KiboApp: React.FC<KiboAppProps> = ({
   useEffect(() => {
     liveActiveRef.current = liveState.active;
     liveUiConfigRef.current = liveState.uiConfig;
+    if (!liveState.active) {
+      setLiveHoverHint(null);
+      setShowLiveFirstTip(false);
+    } else {
+      try {
+        if (localStorage.getItem('kibo_live_seen_tip') !== '1') {
+          localStorage.setItem('kibo_live_seen_tip', '1');
+          setShowLiveFirstTip(true);
+        }
+      } catch (_) {}
+    }
   }, [liveState.active, liveState.uiConfig]);
+
+  useEffect(() => {
+    if (!showLiveFirstTip) return;
+    const t = setTimeout(() => setShowLiveFirstTip(false), 7500);
+    return () => clearTimeout(t);
+  }, [showLiveFirstTip]);
 
   useEffect(() => {
     if (!liveState.active && liveState.error) {
@@ -5949,7 +5968,7 @@ export const KiboApp: React.FC<KiboAppProps> = ({
     : showMediaNotch
     ? 376
     : isLiveNotchActive
-    ? liveState.boxes.length > 0 ? 434 : 388
+    ? (liveState.mode === 'guide' ? 378 : 358) + (liveState.boxes.length > 0 ? 48 : 0)
     : showVolumeHudInNotch
     ? 252
     : showGameHudInNotch
@@ -10586,10 +10605,11 @@ export const KiboApp: React.FC<KiboAppProps> = ({
             </div>
           )}
 
-          {/* STATE 1B-LIVE: NATIVE MATTE NOTCH BAR (ZERO NEON, EXACT KIBO FONT & DESIGN) */}
+          {/* STATE 1B-LIVE: NATIVE MATTE NOTCH BAR (PLAIN-ENGLISH LABELS + UNIVERSAL ICONS + ZERO NEON) */}
           {isLiveNotchActive && (
             <div
               onClick={(e) => e.stopPropagation()}
+              onMouseLeave={() => setLiveHoverHint(null)}
               style={{
                 width: '100%',
                 height: '100%',
@@ -10624,14 +10644,23 @@ export const KiboApp: React.FC<KiboAppProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
                 <button
                   type="button"
-                  title={
-                    liveState.mode === 'copilot'
-                      ? 'Co-Pilot: can click, type & draw (click for Guide only)'
-                      : 'Guide only: replies & pins only, never touches mouse (click for Co-Pilot)'
+                  onMouseEnter={() =>
+                    setLiveHoverHint(
+                      liveState.mode === 'copilot'
+                        ? 'PC Control ON - Kibo can click, type & draw (Double-Esc to pause)'
+                        : 'View Only - Kibo replies & points, never touches your mouse'
+                    )
                   }
-                  onClick={() =>
-                    kiboLiveSession.setMode(liveState.mode === 'copilot' ? 'guide' : 'copilot')
-                  }
+                  onMouseLeave={() => setLiveHoverHint(null)}
+                  onClick={() => {
+                    const nextMode = liveState.mode === 'copilot' ? 'guide' : 'copilot';
+                    kiboLiveSession.setMode(nextMode);
+                    setLiveHoverHint(
+                      nextMode === 'copilot'
+                        ? 'PC Control ON - Kibo can click, type & draw (Double-Esc to pause)'
+                        : 'View Only - Kibo replies & points, never touches your mouse'
+                    );
+                  }}
                   style={{
                     height: 22,
                     padding: '0 8px',
@@ -10647,15 +10676,69 @@ export const KiboApp: React.FC<KiboAppProps> = ({
                     fontWeight: 600,
                     letterSpacing: '-0.01em',
                     cursor: 'pointer',
+                    whiteSpace: 'nowrap',
                   }}
                 >
-                  {liveState.mode === 'copilot' ? 'Co-Pilot' : 'Guide'}
+                  {liveState.mode === 'copilot' ? 'Control' : 'View Only'}
                 </button>
 
                 <button
                   type="button"
-                  title={liveState.micMuted ? 'Unmute mic' : 'Mute mic'}
-                  onClick={() => kiboLiveSession.setMicMuted(!liveState.micMuted)}
+                  onMouseEnter={() =>
+                    setLiveHoverHint(
+                      liveState.watchMode
+                        ? 'Auto-React ON - Kibo reacts automatically when your screen updates'
+                        : 'Auto-React OFF - Click so Kibo reacts automatically to screen changes'
+                    )
+                  }
+                  onMouseLeave={() => setLiveHoverHint(null)}
+                  onClick={() => {
+                    const nextWatch = !liveState.watchMode;
+                    kiboLiveSession.setWatchMode(nextWatch);
+                    setLiveHoverHint(
+                      nextWatch
+                        ? 'Auto-React ON - Kibo reacts automatically when your screen updates'
+                        : 'Auto-React OFF - Click so Kibo reacts automatically to screen changes'
+                    );
+                  }}
+                  style={{
+                    height: 22,
+                    padding: '0 8px',
+                    borderRadius: 999,
+                    border: liveState.watchMode
+                      ? '1px solid rgba(255, 255, 255, 0.30)'
+                      : '1px solid rgba(255, 255, 255, 0.10)',
+                    background: liveState.watchMode
+                      ? '#F4F4F5'
+                      : 'rgba(255, 255, 255, 0.05)',
+                    color: liveState.watchMode ? '#0A0A0D' : '#A1A1AA',
+                    fontFamily: 'inherit',
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  Auto
+                </button>
+
+                <button
+                  type="button"
+                  onMouseEnter={() =>
+                    setLiveHoverHint(
+                      liveState.micMuted
+                        ? 'Microphone muted - Click to unmute'
+                        : 'Microphone ON - Click to mute'
+                    )
+                  }
+                  onMouseLeave={() => setLiveHoverHint(null)}
+                  onClick={() => {
+                    const nextMuted = !liveState.micMuted;
+                    kiboLiveSession.setMicMuted(nextMuted);
+                    setLiveHoverHint(
+                      nextMuted ? 'Microphone muted - Click to unmute' : 'Microphone ON - Click to mute'
+                    );
+                  }}
                   style={{
                     width: 22,
                     height: 22,
@@ -10680,56 +10763,60 @@ export const KiboApp: React.FC<KiboAppProps> = ({
 
                 <button
                   type="button"
-                  title={
-                    liveState.watchMode
-                      ? 'Watch Mode ON: auto-reacts when screen changes (click to turn off)'
-                      : 'Watch Mode OFF: click to auto-watch and react to screen changes'
+                  onMouseEnter={() =>
+                    setLiveHoverHint(
+                      liveState.screenEnabled
+                        ? 'Screen Vision ON - Kibo can see your screen (click to pause)'
+                        : 'Screen Vision paused - Click so Kibo can see your screen'
+                    )
                   }
-                  onClick={() => kiboLiveSession.setWatchMode(!liveState.watchMode)}
-                  style={{
-                    height: 22,
-                    padding: '0 8px',
-                    borderRadius: 999,
-                    border: liveState.watchMode
-                      ? '1px solid rgba(255, 255, 255, 0.30)'
-                      : '1px solid rgba(255, 255, 255, 0.10)',
-                    background: liveState.watchMode
-                      ? '#F4F4F5'
-                      : 'rgba(255, 255, 255, 0.05)',
-                    color: liveState.watchMode ? '#0A0A0D' : '#A1A1AA',
-                    fontFamily: 'inherit',
-                    fontSize: 10.5,
-                    fontWeight: 600,
-                    cursor: 'pointer',
+                  onMouseLeave={() => setLiveHoverHint(null)}
+                  onClick={() => {
+                    const nextScr = !liveState.screenEnabled;
+                    kiboLiveSession.setScreenEnabled(nextScr);
+                    setLiveHoverHint(
+                      nextScr
+                        ? 'Screen Vision ON - Kibo can see your screen (click to pause)'
+                        : 'Screen Vision paused - Click so Kibo can see your screen'
+                    );
                   }}
-                >
-                  {liveState.watchMode ? 'Watching' : 'Watch'}
-                </button>
-
-                <button
-                  type="button"
-                  title={liveState.screenEnabled ? 'Pause screen vision' : 'Resume screen vision'}
-                  onClick={() => kiboLiveSession.setScreenEnabled(!liveState.screenEnabled)}
                   style={{
+                    width: 22,
                     height: 22,
-                    padding: '0 7px',
                     borderRadius: 999,
                     border: '1px solid rgba(255, 255, 255, 0.10)',
-                    background: 'rgba(255, 255, 255, 0.05)',
-                    color: liveState.screenEnabled ? '#D4D4D8' : '#71717A',
-                    fontFamily: 'inherit',
-                    fontSize: 10.5,
-                    fontWeight: 600,
+                    background: liveState.screenEnabled
+                      ? 'rgba(255, 255, 255, 0.07)'
+                      : 'rgba(255, 255, 255, 0.03)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
                     cursor: 'pointer',
+                    padding: 0,
                   }}
                 >
-                  {liveState.screenEnabled ? 'Eye' : 'Off'}
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke={liveState.screenEnabled ? '#E4E4E7' : '#71717A'}
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <rect x="2" y="3" width="20" height="14" rx="2.5" />
+                    <line x1="8" y1="21" x2="16" y2="21" />
+                    <line x1="12" y1="17" x2="12" y2="21" />
+                    {!liveState.screenEnabled && <line x1="3" y1="21" x2="21" y2="3" />}
+                  </svg>
                 </button>
 
                 {liveState.boxes.length > 0 && (
                   <button
                     type="button"
-                    title="Clear all pinned notes"
+                    onMouseEnter={() => setLiveHoverHint('Clear all pinned text boxes on screen')}
+                    onMouseLeave={() => setLiveHoverHint(null)}
                     onClick={() => kiboLiveSession.clearBoxes()}
                     style={{
                       height: 22,
@@ -10750,7 +10837,8 @@ export const KiboApp: React.FC<KiboAppProps> = ({
 
                 <button
                   type="button"
-                  title="End Live Mode"
+                  onMouseEnter={() => setLiveHoverHint(`End Live Mode (${customShortcuts.live})`)}
+                  onMouseLeave={() => setLiveHoverHint(null)}
                   onClick={() => handleToggleLiveMode()}
                   style={{
                     height: 22,
@@ -16225,6 +16313,38 @@ export const KiboApp: React.FC<KiboAppProps> = ({
           })}
         </div>
       )}
+
+      {/* Instant matte hover explain-pill + one-time first-launch Live tip cleanly below top notch */}
+      {!isSettingsOnlyWindow &&
+        isLiveNotchActive &&
+        (Boolean(liveHoverHint) || (showLiveFirstTip && !liveState.replyText)) && (
+          <div
+            style={{
+              position: 'fixed',
+              left: '50%',
+              top: (notchStyle === 'floating' ? floatingTopOffset : 0) + notchShellHeight + 8,
+              transform: 'translateX(-50%)',
+              maxWidth: 460,
+              padding: '6px 13px',
+              borderRadius: 12,
+              background: notchStyle === 'floating' ? 'rgba(11, 12, 15, 0.96)' : '#0A0A0D',
+              border: '1px solid rgba(255, 255, 255, 0.11)',
+              boxShadow: '0 12px 28px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.07)',
+              color: '#D4D4D8',
+              fontFamily: 'inherit',
+              fontSize: 11.5,
+              fontWeight: 500,
+              lineHeight: 1.4,
+              letterSpacing: '-0.01em',
+              textAlign: 'center',
+              pointerEvents: 'none',
+              zIndex: 9965,
+            }}
+          >
+            {liveHoverHint ||
+              'Just speak naturally. Control lets Kibo click & type, Auto reacts to screen changes, and Double-Esc pauses anytime.'}
+          </div>
+        )}
 
       {/* Kibo Live Native Reply Card: pure matte typography (no Kibo avatar), spawns near cursor & detaches by default */}
       {!isSettingsOnlyWindow &&
